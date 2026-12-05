@@ -101,10 +101,10 @@ impl AlakirSock {
         }
         head.push_str("\r\n");
 
-        stream.write_all(head.as_bytes())?;
-        if !body.is_empty() {
-            stream.write_all(body)?;
-        }
+        let mut req_bytes = Vec::with_capacity(head.len() + body.len());
+        req_bytes.extend_from_slice(head.as_bytes());
+        req_bytes.extend_from_slice(body);
+        stream.write_all(&req_bytes)?;
         stream.flush()?;
 
         let mut raw = Vec::new();
@@ -199,10 +199,36 @@ mod tests {
         let handle = thread::spawn(move || {
             for _ in 0..3 {
                 let (mut conn, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = conn.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = conn.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break req_buf.len();
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() < header_end + content_len {
+                    let n = conn.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let first_line = head_str.lines().next().unwrap_or("");
                 let resp = if first_line.starts_with("POST /v1/cas ") {
                     let b = r#"{"digest":"sha256:deadbeef","len":5}"#;
                     format!(
