@@ -130,7 +130,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

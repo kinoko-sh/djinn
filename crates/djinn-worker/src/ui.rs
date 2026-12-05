@@ -55,6 +55,40 @@ pub fn percent_encode_path(s: &str) -> String {
     out
 }
 
+pub fn render_login(error: Option<&str>) -> String {
+    let err_html = match error {
+        Some(msg) => format!(
+            r#"<div class="card" style="border-color:var(--err);color:var(--err)">{}</div>"#,
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Djinn — Sign in</title>
+<style>{STYLE}</style>
+</head>
+<body>
+<main style="max-width:420px;margin-top:64px">
+  <header>
+    <h1>Djinn</h1>
+    <span class="muted">Private</span>
+  </header>
+  {err_html}
+  <form method="POST" action="/login" class="card" style="flex-direction:column">
+    <input type="password" name="token" placeholder="Access token" required autofocus style="background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font:inherit">
+    <button type="submit">Sign in</button>
+  </form>
+</main>
+</body>
+</html>"#
+    )
+}
+
 pub fn render_index(sessions: &[SessionSummary]) -> String {
     let mut rows = String::new();
     if sessions.is_empty() {

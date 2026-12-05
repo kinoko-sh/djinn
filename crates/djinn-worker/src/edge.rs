@@ -10,8 +10,14 @@ use djinn_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::slack::{SlackEnvelope, header_ci, strip_leading_mention, verify_slack_request};
-use crate::ui::{percent_encode_path, render_index, render_session};
+use crate::slack::{
+    SlackEnvelope, ct_eq, header_ci, hex_encode, hmac_sha256, strip_leading_mention,
+    verify_slack_request,
+};
+use crate::ui::{percent_encode_path, render_index, render_login, render_session};
+
+const AUTH_COOKIE_NAME: &str = "djinn_auth";
+const AUTH_COOKIE_CONTEXT: &[u8] = b"djinn-ui-cookie-v1";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 enum PendingUi {
@@ -70,11 +76,37 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
             vec![Cmd::reply_http(req.id, HttpResponse::text(200, "ok"))],
         ),
         ("POST", "/slack/events") => (state.clone(), handle_slack_events(&req, &worker, ctx)),
+        ("GET", "/login") => (
+            state.clone(),
+            vec![Cmd::reply_http(
+                req.id,
+                HttpResponse::html(200, render_login(None)),
+            )],
+        ),
+        ("POST", "/login") => (state.clone(), handle_login(&req, ctx)),
+        ("POST", "/logout") => (state.clone(), handle_logout(&req)),
+        _ => {
+            if let Err(resp) = require_auth(&req, want_json, ctx) {
+                return (state.clone(), vec![Cmd::reply_http(req.id, resp)]);
+            }
+            handle_authed_http(state, req, &worker, want_json, ctx)
+        }
+    }
+}
+
+fn handle_authed_http(
+    state: &mut EdgeState,
+    req: HttpRequest,
+    worker: &str,
+    want_json: bool,
+    ctx: &mut Ctx,
+) -> (EdgeState, Vec<Cmd>) {
+    match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/api/messages") => {
             let new_id = format!("web:{}", ctx.uuid_v4());
             (
                 state.clone(),
-                handle_api_message(&req, &worker, Some(new_id), ctx),
+                handle_api_message(&req, worker, Some(new_id), ctx),
             )
         }
         ("GET", "/") | ("GET", "/sessions") => {
@@ -119,7 +151,7 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
             let session_id = percent_decode(inner);
             (
                 state.clone(),
-                handle_api_message(&req, &worker, Some(session_id), ctx),
+                handle_api_message(&req, worker, Some(session_id), ctx),
             )
         }
         _ => (
@@ -130,6 +162,113 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
             )],
         ),
     }
+}
+
+fn configured_ui_token(ctx: &Ctx) -> Option<&str> {
+    ctx.env("DJINN_UI_TOKEN")
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.env("ALAKIR_API_TOKEN").filter(|s| !s.is_empty()))
+}
+
+fn expected_cookie_value(token: &str) -> String {
+    hex_encode(&hmac_sha256(token.as_bytes(), AUTH_COOKIE_CONTEXT))
+}
+
+fn extract_cookie<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    let raw = header_ci(headers, "cookie")?;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn require_auth(req: &HttpRequest, want_json: bool, ctx: &mut Ctx) -> Result<(), HttpResponse> {
+    let Some(token) = configured_ui_token(ctx) else {
+        ctx.error("no DJINN_UI_TOKEN or ALAKIR_API_TOKEN configured; failing closed");
+        return Err(HttpResponse::text(500, "auth token not configured"));
+    };
+
+    if let Some(auth) = header_ci(&req.headers, "authorization")
+        && let Some(bearer) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        && ct_eq(bearer.trim().as_bytes(), token.as_bytes())
+    {
+        return Ok(());
+    }
+
+    let want_cookie = expected_cookie_value(token);
+    if let Some(cookie_val) = extract_cookie(&req.headers, AUTH_COOKIE_NAME)
+        && ct_eq(cookie_val.as_bytes(), want_cookie.as_bytes())
+    {
+        return Ok(());
+    }
+
+    if req.method == "GET" && !want_json && !req.path.starts_with("/api/") {
+        let mut headers = BTreeMap::new();
+        headers.insert("location".into(), "/login".into());
+        return Err(HttpResponse {
+            status: 302,
+            headers,
+            body: Vec::new(),
+        });
+    }
+    Err(HttpResponse::text(401, "unauthorized"))
+}
+
+fn handle_login(req: &HttpRequest, ctx: &mut Ctx) -> Vec<Cmd> {
+    let Some(expected) = configured_ui_token(ctx) else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(500, "auth token not configured"),
+        )];
+    };
+    let fields = parse_form_urlencoded(&req.body);
+    let provided = fields.get("token").map(String::as_str).unwrap_or("");
+    if !ct_eq(provided.trim().as_bytes(), expected.as_bytes()) {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::html(401, render_login(Some("Invalid access token."))),
+        )];
+    }
+    let mac = expected_cookie_value(expected);
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "set-cookie".into(),
+        format!(
+            "{AUTH_COOKIE_NAME}={mac}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
+        ),
+    );
+    headers.insert("location".into(), "/".into());
+    vec![Cmd::reply_http(
+        req.id,
+        HttpResponse {
+            status: 303,
+            headers,
+            body: Vec::new(),
+        },
+    )]
+}
+
+fn handle_logout(req: &HttpRequest) -> Vec<Cmd> {
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "set-cookie".into(),
+        format!("{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"),
+    );
+    headers.insert("location".into(), "/login".into());
+    vec![Cmd::reply_http(
+        req.id,
+        HttpResponse {
+            status: 303,
+            headers,
+            body: Vec::new(),
+        },
+    )]
 }
 
 fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cmd> {
@@ -410,5 +549,84 @@ mod tests {
             SessionMsg::UserMessage { text, .. } => assert_eq!(text, "run tests"),
             other => panic!("unexpected msg: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ui_and_api_fail_closed_without_auth() {
+        let mut h = TestHarness::<EdgeWorker>::new();
+
+        // Missing token -> 500 fail closed.
+        let cmds = h.send(Msg::Http(HttpRequest::get(1, "/")));
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 500);
+
+        h.env.insert("ALAKIR_API_TOKEN".into(), "secret-tok".into());
+
+        // Unauthenticated browser GET -> 302 /login.
+        let cmds = h.send(Msg::Http(HttpRequest::get(2, "/")));
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.headers.get("location").map(String::as_str),
+            Some("/login")
+        );
+
+        // Unauthenticated POST /api/messages -> 401.
+        let cmds = h.send(Msg::Http(HttpRequest::post(
+            3,
+            "/api/messages",
+            br#"{"text":"pwn"}"#.to_vec(),
+        )));
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 401);
+
+        // Login sets HttpOnly cookie -> subsequent GET / calls Index DO.
+        let cmds = h.send(Msg::Http(HttpRequest::post(
+            4,
+            "/login",
+            b"token=secret-tok".to_vec(),
+        )));
+        let cookie = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => {
+                    assert_eq!(response.status, 303);
+                    response.headers.get("set-cookie").cloned()
+                }
+                _ => None,
+            })
+            .expect("expected Set-Cookie");
+        let cookie_pair = cookie.split(';').next().unwrap().to_string();
+
+        let mut req = HttpRequest::get(5, "/");
+        req.headers.insert("cookie".into(), cookie_pair);
+        let cmds = h.send(Msg::Http(req));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::CallDo { .. })));
+
+        // Bearer token works on POST /api/messages.
+        let mut api_req = HttpRequest::post(6, "/api/messages", br#"{"text":"hello"}"#.to_vec());
+        api_req
+            .headers
+            .insert("authorization".into(), "Bearer secret-tok".into());
+        let cmds = h.send(Msg::Http(api_req));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::CastDo { .. })));
     }
 }
