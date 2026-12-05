@@ -1,0 +1,308 @@
+//! Pluggable agent harnesses (`echo` for dev/tests, `claude` for Claude Code BYOSub OAuth).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use djinn_proto::{SessionArchive, TurnInput};
+use serde::Deserialize;
+
+#[derive(Debug, Clone)]
+pub struct TurnOutput {
+    pub reply: String,
+    pub claude_session_id: Option<String>,
+    pub archive: Option<SessionArchive>,
+}
+
+pub trait Harness {
+    fn run(
+        &self,
+        input: &TurnInput,
+        prior_archive: Option<&SessionArchive>,
+    ) -> Result<TurnOutput, String>;
+}
+
+pub fn select_harness(name: &str) -> Result<Box<dyn Harness>, String> {
+    match name {
+        "echo" => Ok(Box::new(EchoHarness)),
+        "claude" => Ok(Box::new(ClaudeHarness::from_env())),
+        other => Err(format!(
+            "unknown harness '{other}' (expected 'claude' or 'echo')"
+        )),
+    }
+}
+
+/// Instant deterministic harness for local testing and smoke-checking the full DO + CAS loop.
+pub struct EchoHarness;
+
+impl Harness for EchoHarness {
+    fn run(
+        &self,
+        input: &TurnInput,
+        prior_archive: Option<&SessionArchive>,
+    ) -> Result<TurnOutput, String> {
+        let mut files = prior_archive.map(|a| a.files.clone()).unwrap_or_default();
+        let turn_num = files.len() + 1;
+        files.insert(
+            format!("echo/turn-{turn_num:04}.txt"),
+            input.prompt.as_bytes().to_vec(),
+        );
+        let sid = input
+            .claude_session_id
+            .clone()
+            .unwrap_or_else(|| format!("echo-{}", input.session_id));
+        Ok(TurnOutput {
+            reply: format!("echo (turn {turn_num}): {}", input.prompt),
+            claude_session_id: Some(sid),
+            archive: Some(SessionArchive { files }),
+        })
+    }
+}
+
+/// Claude Code CLI harness supporting BYOSub via `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`).
+pub struct ClaudeHarness {
+    pub claude_bin: String,
+    pub work_dir: PathBuf,
+    pub home_dir: PathBuf,
+    pub permission_mode: Option<String>,
+}
+
+impl ClaudeHarness {
+    pub fn from_env() -> Self {
+        let claude_bin = std::env::var("DJINN_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
+        // Inside Alakir's systemd PrivateTmp sandbox, /tmp is isolated per job, so fixed
+        // paths give Claude an identical project slug across every resumed turn.
+        let work_dir = std::env::var("DJINN_WORK_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("djinn-work"));
+        let home_dir = std::env::var("DJINN_HOME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("djinn-home"));
+        let permission_mode = std::env::var("DJINN_CLAUDE_PERMISSION_MODE")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self {
+            claude_bin,
+            work_dir,
+            home_dir,
+            permission_mode,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeJsonOutput {
+    #[serde(default)]
+    result: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+impl Harness for ClaudeHarness {
+    fn run(
+        &self,
+        input: &TurnInput,
+        prior_archive: Option<&SessionArchive>,
+    ) -> Result<TurnOutput, String> {
+        fs::create_dir_all(&self.work_dir)
+            .map_err(|e| format!("create work_dir {:?}: {e}", self.work_dir))?;
+        let projects_root = self.home_dir.join(".claude").join("projects");
+        fs::create_dir_all(&projects_root)
+            .map_err(|e| format!("create claude projects dir: {e}"))?;
+
+        if let Some(archive) = prior_archive {
+            restore_archive(&projects_root, archive)
+                .map_err(|e| format!("restore session archive: {e}"))?;
+        }
+
+        let mut cmd = Command::new(&self.claude_bin);
+        cmd.current_dir(&self.work_dir)
+            .env("HOME", &self.home_dir)
+            .arg("-p")
+            .arg(&input.prompt)
+            .arg("--output-format")
+            .arg("json");
+
+        if let Some(sid) = &input.claude_session_id
+            && !sid.is_empty()
+        {
+            cmd.arg("--resume").arg(sid);
+        }
+        if let Some(mode) = &self.permission_mode {
+            cmd.arg("--permission-mode").arg(mode);
+        }
+        // If CLAUDE_CODE_OAUTH_TOKEN is set, make sure an empty/stray ANTHROPIC_API_KEY
+        // does not override subscription auth.
+        if std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_ok_and(|v| !v.is_empty())
+            && std::env::var("ANTHROPIC_API_KEY")
+                .map(|v| v.is_empty())
+                .unwrap_or(false)
+        {
+            cmd.env_remove("ANTHROPIC_API_KEY");
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("spawn '{}': {e}", self.claude_bin))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        let parsed = parse_claude_output(&stdout);
+        if !output.status.success() {
+            let detail = parsed
+                .as_ref()
+                .map(|p| p.result.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let s = stderr.trim();
+                    if s.is_empty() { stdout.trim() } else { s }
+                });
+            return Err(format!("claude exited with {}: {detail}", output.status));
+        }
+
+        let parsed = parsed.ok_or_else(|| {
+            format!(
+                "could not parse claude json output: {}",
+                stdout.chars().take(400).collect::<String>()
+            )
+        })?;
+        if parsed.is_error {
+            return Err(format!("claude reported error: {}", parsed.result));
+        }
+
+        let archive =
+            pack_archive(&projects_root).map_err(|e| format!("pack session archive: {e}"))?;
+
+        Ok(TurnOutput {
+            reply: parsed.result,
+            claude_session_id: parsed
+                .session_id
+                .or_else(|| input.claude_session_id.clone()),
+            archive: if archive.files.is_empty() {
+                None
+            } else {
+                Some(archive)
+            },
+        })
+    }
+}
+
+/// Claude `--output-format json` outputs a single JSON object (or JSON lines ending in the result).
+fn parse_claude_output(stdout: &str) -> Option<ClaudeJsonOutput> {
+    let trimmed = stdout.trim();
+    if let Ok(parsed) = serde_json::from_str::<ClaudeJsonOutput>(trimmed) {
+        return Some(parsed);
+    }
+    for line in trimmed.lines().rev() {
+        let l = line.trim();
+        if l.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<ClaudeJsonOutput>(l)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn restore_archive(root: &Path, archive: &SessionArchive) -> io::Result<()> {
+    for (rel, bytes) in &archive.files {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(io::Error::other(format!(
+                "unsafe archive path rejected: {rel}"
+            )));
+        }
+        let dest = root.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, bytes)?;
+    }
+    Ok(())
+}
+
+fn pack_archive(root: &Path) -> io::Result<SessionArchive> {
+    let mut files = BTreeMap::new();
+    if root.exists() {
+        walk_dir(root, root, &mut files)?;
+    }
+    Ok(SessionArchive { files })
+}
+
+fn walk_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            walk_dir(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let key = rel.to_string_lossy().replace('\\', "/");
+            out.insert(key, fs::read(&path)?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_json_single_and_multiline() {
+        let single = r#"{"type":"result","subtype":"success","is_error":false,"result":"done!","session_id":"sid-42"}"#;
+        let p = parse_claude_output(single).unwrap();
+        assert_eq!(p.result, "done!");
+        assert_eq!(p.session_id.as_deref(), Some("sid-42"));
+        assert!(!p.is_error);
+
+        let multi = "noise\n{\"result\":\"ok\",\"session_id\":\"s2\",\"is_error\":false}\n";
+        let p2 = parse_claude_output(multi).unwrap();
+        assert_eq!(p2.result, "ok");
+        assert_eq!(p2.session_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn archive_rejects_path_traversal() {
+        let mut files = BTreeMap::new();
+        files.insert("../escape.txt".into(), b"bad".to_vec());
+        let arch = SessionArchive { files };
+        let tmp = std::env::temp_dir().join(format!("djinn-arch-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        assert!(restore_archive(&tmp, &arch).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn echo_harness_persists_turns_in_archive() {
+        let h = EchoHarness;
+        let input = TurnInput {
+            run_id: "r1".into(),
+            session_id: "C1:1.0".into(),
+            worker_name: "djinn".into(),
+            prompt: "hi".into(),
+            harness: "echo".into(),
+            claude_session_id: None,
+            session_cas: None,
+        };
+        let out1 = h.run(&input, None).unwrap();
+        assert_eq!(out1.reply, "echo (turn 1): hi");
+        let out2 = h.run(&input, out1.archive.as_ref()).unwrap();
+        assert_eq!(out2.reply, "echo (turn 2): hi");
+        assert_eq!(out2.archive.unwrap().files.len(), 2);
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "djinn-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Djinn Elm-Wasm edge worker, Session DO, Index DO, and HTML UI"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alakir-sdk = { workspace = true }
+djinn-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

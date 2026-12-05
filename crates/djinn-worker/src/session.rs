@@ -1,0 +1,748 @@
+//! `Session` Durable Object — one actor per conversation/Slack thread.
+//!
+//! Pure Elm state machine:
+//! - Deduplicates Slack `event_id`s.
+//! - Runs one turn at a time; queues incoming messages while `Running` and coalesces them next.
+//! - Stores `TurnInput` in CAS, triggers `POST /v1/jobs/run/djinn-runner`, sets watchdog alarm.
+//! - On `JobDone`, updates `claude_session_id` + `session_cas`, replies in Slack thread, drains queue.
+
+use std::collections::BTreeMap;
+
+use alakir_sdk::{
+    Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx,
+};
+use djinn_proto::{
+    INDEX_CLASS, INDEX_ID, IndexMsg, QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery,
+    SessionSnapshot, SessionStatus, SessionSummary, Turn, TurnInput, TurnRole, WORKER_NAME_DEFAULT,
+};
+use serde::{Deserialize, Serialize};
+
+const MAX_SEEN_EVENTS: usize = 64;
+const DEFAULT_WATCHDOG_MS: u64 = 10 * 60 * 1_000;
+const DEFAULT_ALAKIR_API_URL: &str = "http://127.0.0.1:7400";
+const DEFAULT_HARNESS: &str = "claude";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum RunPhase {
+    StoringInput,
+    SpawningJob,
+    Running,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveRun {
+    run_id: String,
+    started_at_ms: u64,
+    phase: RunPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum PendingEffect {
+    StoreTurnInput { run_id: String },
+    SpawnJob { run_id: String },
+    PostSlackReply { run_id: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionState {
+    pub id: String,
+    pub channel: String,
+    pub thread_ts: String,
+    pub reply_to_slack: bool,
+    pub claude_session_id: Option<String>,
+    pub session_cas: Option<String>,
+    active: Option<ActiveRun>,
+    pub queue: Vec<QueuedMessage>,
+    pub turns: Vec<Turn>,
+    seen_events: Vec<String>,
+    next_effect_id: u64,
+    pending_effects: BTreeMap<u64, PendingEffect>,
+    pub updated_at_ms: u64,
+}
+
+impl SessionState {
+    fn status(&self) -> SessionStatus {
+        if self.active.is_some() {
+            SessionStatus::Running
+        } else {
+            SessionStatus::Idle
+        }
+    }
+
+    fn alloc_effect(&mut self, eff: PendingEffect) -> u64 {
+        self.next_effect_id = self.next_effect_id.wrapping_add(1).max(1);
+        let id = self.next_effect_id;
+        self.pending_effects.insert(id, eff);
+        id
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        let last_preview = self
+            .turns
+            .last()
+            .map(|t| truncate_preview(&t.text, 120))
+            .or_else(|| self.queue.last().map(|q| truncate_preview(&q.text, 120)))
+            .unwrap_or_default();
+        SessionSummary {
+            id: self.id.clone(),
+            channel: self.channel.clone(),
+            thread_ts: self.thread_ts.clone(),
+            status: self.status(),
+            turn_count: self.turns.len(),
+            queued_count: self.queue.len(),
+            last_preview,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            id: self.id.clone(),
+            channel: self.channel.clone(),
+            thread_ts: self.thread_ts.clone(),
+            reply_to_slack: self.reply_to_slack,
+            status: self.status(),
+            active_run_id: self.active.as_ref().map(|a| a.run_id.clone()),
+            claude_session_id: self.claude_session_id.clone(),
+            session_cas: self.session_cas.clone(),
+            queued: self.queue.clone(),
+            turns: self.turns.clone(),
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
+pub struct SessionActor;
+
+impl Actor for SessionActor {
+    type State = SessionState;
+
+    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
+        if state.id.is_empty()
+            && let Some(key) = ctx.self_key()
+        {
+            state.id = key.id.clone();
+        }
+
+        let mut cmds = Vec::new();
+        match msg {
+            Msg::Cast { payload, .. } | Msg::Actor { payload, .. } => {
+                match serde_json::from_slice::<SessionMsg>(&payload) {
+                    Ok(SessionMsg::UserMessage {
+                        event_id,
+                        channel,
+                        thread_ts,
+                        user,
+                        text,
+                        reply_to_slack,
+                    }) => {
+                        handle_user_message(
+                            &mut state,
+                            event_id,
+                            channel,
+                            thread_ts,
+                            user,
+                            text,
+                            reply_to_slack,
+                            ctx,
+                            &mut cmds,
+                        );
+                    }
+                    Ok(SessionMsg::JobDone {
+                        run_id,
+                        reply,
+                        claude_session_id,
+                        session_cas,
+                        error,
+                    }) => {
+                        handle_job_done(
+                            &mut state,
+                            run_id,
+                            reply,
+                            claude_session_id,
+                            session_cas,
+                            error,
+                            ctx,
+                            &mut cmds,
+                        );
+                    }
+                    Err(e) => {
+                        ctx.warn(format!("session ignoring invalid cast payload: {e}"));
+                    }
+                }
+            }
+            Msg::Call {
+                call_id, payload, ..
+            } => {
+                let query = serde_json::from_slice::<SessionQuery>(&payload)
+                    .unwrap_or(SessionQuery::Snapshot);
+                match query {
+                    SessionQuery::Snapshot => {
+                        let bytes = serde_json::to_vec(&state.snapshot()).unwrap_or_default();
+                        cmds.push(Cmd::reply_call(call_id, bytes));
+                    }
+                }
+            }
+            Msg::EffectResult { id, result } => {
+                handle_effect_result(&mut state, id, result, ctx, &mut cmds);
+            }
+            Msg::Alarm { tag, .. } => {
+                if let Some(run_id) = tag.strip_prefix("watchdog:")
+                    && state.active.as_ref().is_some_and(|a| a.run_id == run_id)
+                {
+                    ctx.warn(format!(
+                        "session {} watchdog fired for run {run_id}",
+                        state.id
+                    ));
+                    finish_run(
+                        &mut state,
+                        run_id.to_string(),
+                        String::new(),
+                        Some("agent job timed out".to_string()),
+                        ctx,
+                        &mut cmds,
+                    );
+                }
+            }
+            Msg::Http(req) => {
+                cmds.push(Cmd::reply_http(
+                    req.id,
+                    HttpResponse::json(200, &state.snapshot()),
+                ));
+            }
+        }
+        (state, cmds)
+    }
+
+    fn view(state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
+        Some(HttpResponse::json(200, &state.snapshot()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_user_message(
+    state: &mut SessionState,
+    event_id: String,
+    channel: String,
+    thread_ts: String,
+    user: String,
+    text: String,
+    reply_to_slack: bool,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    if !event_id.is_empty() {
+        if state.seen_events.iter().any(|e| e == &event_id) {
+            ctx.debug(format!("deduped event {event_id}"));
+            return;
+        }
+        state.seen_events.push(event_id);
+        if state.seen_events.len() > MAX_SEEN_EVENTS {
+            state.seen_events.remove(0);
+        }
+    }
+
+    if state.channel.is_empty() {
+        state.channel = channel;
+    }
+    if state.thread_ts.is_empty() {
+        state.thread_ts = thread_ts;
+    }
+    state.reply_to_slack = reply_to_slack;
+    state.updated_at_ms = ctx.now_ms();
+
+    if state.active.is_some() {
+        state.queue.push(QueuedMessage {
+            user,
+            text,
+            at_ms: ctx.now_ms(),
+        });
+        emit_index_upsert(state, ctx, cmds);
+        return;
+    }
+
+    state.turns.push(Turn {
+        role: TurnRole::User,
+        author: user,
+        text: text.clone(),
+        at_ms: ctx.now_ms(),
+        run_id: None,
+    });
+    start_turn(state, text, ctx, cmds);
+    emit_index_upsert(state, ctx, cmds);
+}
+
+fn start_turn(state: &mut SessionState, prompt: String, ctx: &mut Ctx, cmds: &mut Vec<Cmd>) {
+    let run_id = ctx.uuid_v4();
+    let worker_name = worker_name(ctx);
+    let harness = ctx
+        .env("DJINN_HARNESS")
+        .unwrap_or(DEFAULT_HARNESS)
+        .to_string();
+
+    let input = TurnInput {
+        run_id: run_id.clone(),
+        session_id: state.id.clone(),
+        worker_name,
+        prompt,
+        harness,
+        claude_session_id: state.claude_session_id.clone(),
+        session_cas: state.session_cas.clone(),
+    };
+    let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
+
+    state.active = Some(ActiveRun {
+        run_id: run_id.clone(),
+        started_at_ms: ctx.now_ms(),
+        phase: RunPhase::StoringInput,
+    });
+    state.updated_at_ms = ctx.now_ms();
+
+    let eff_id = state.alloc_effect(PendingEffect::StoreTurnInput {
+        run_id: run_id.clone(),
+    });
+    cmds.push(Cmd::cas_put(eff_id, input_bytes));
+
+    let watchdog_ms = ctx
+        .env("DJINN_WATCHDOG_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WATCHDOG_MS);
+    cmds.push(Cmd::set_alarm(
+        ctx.now_ms().saturating_add(watchdog_ms),
+        watchdog_tag(&run_id),
+    ));
+}
+
+fn handle_effect_result(
+    state: &mut SessionState,
+    id: u64,
+    result: EffectOutput,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    let Some(pending) = state.pending_effects.remove(&id) else {
+        return;
+    };
+    match pending {
+        PendingEffect::StoreTurnInput { run_id } => {
+            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                return;
+            }
+            match result {
+                EffectOutput::CasPutOk { digest } => {
+                    if let Some(active) = state.active.as_mut() {
+                        active.phase = RunPhase::SpawningJob;
+                    }
+                    spawn_runner_job(state, &run_id, &digest, ctx, cmds);
+                }
+                EffectOutput::CasErr(e) => {
+                    finish_run(
+                        state,
+                        run_id,
+                        String::new(),
+                        Some(format!("failed to store turn input in CAS: {e}")),
+                        ctx,
+                        cmds,
+                    );
+                }
+                other => {
+                    finish_run(
+                        state,
+                        run_id,
+                        String::new(),
+                        Some(format!("unexpected CAS effect result: {other:?}")),
+                        ctx,
+                        cmds,
+                    );
+                }
+            }
+        }
+        PendingEffect::SpawnJob { run_id } => {
+            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                return;
+            }
+            match result {
+                EffectOutput::Http { status, .. } if (200..300).contains(&status) => {
+                    if let Some(active) = state.active.as_mut() {
+                        active.phase = RunPhase::Running;
+                    }
+                }
+                EffectOutput::Http { status, body, .. } => {
+                    let msg = String::from_utf8_lossy(&body);
+                    finish_run(
+                        state,
+                        run_id,
+                        String::new(),
+                        Some(format!("failed to spawn runner job (HTTP {status}): {msg}")),
+                        ctx,
+                        cmds,
+                    );
+                }
+                EffectOutput::HttpErr(e) => {
+                    finish_run(
+                        state,
+                        run_id,
+                        String::new(),
+                        Some(format!("failed to spawn runner job: {e}")),
+                        ctx,
+                        cmds,
+                    );
+                }
+                _ => {}
+            }
+        }
+        PendingEffect::PostSlackReply { run_id } => {
+            if let EffectOutput::Http { status, body, .. } = result {
+                if !(200..300).contains(&status) {
+                    ctx.warn(format!(
+                        "slack postMessage failed for run {run_id} ({status}): {}",
+                        String::from_utf8_lossy(&body)
+                    ));
+                }
+            } else if let EffectOutput::HttpErr(e) = result {
+                ctx.warn(format!("slack postMessage error for run {run_id}: {e}"));
+            }
+        }
+    }
+}
+
+fn spawn_runner_job(
+    state: &mut SessionState,
+    run_id: &str,
+    input_cas: &str,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    let api_base = ctx
+        .env("ALAKIR_API_URL")
+        .unwrap_or(DEFAULT_ALAKIR_API_URL)
+        .trim_end_matches('/');
+    let job_name = ctx.env("DJINN_RUNNER_JOB").unwrap_or(RUNNER_JOB_NAME);
+    let url = format!("{api_base}/v1/jobs/run/{job_name}");
+
+    let mut env = BTreeMap::new();
+    env.insert("INPUT_CAS".to_string(), input_cas.to_string());
+    env.insert("SESSION_ID".to_string(), state.id.clone());
+    env.insert("WORKER_NAME".to_string(), worker_name(ctx));
+    env.insert("RUN_ID".to_string(), run_id.to_string());
+
+    let body = serde_json::to_vec(&serde_json::json!({ "env": env })).unwrap_or_default();
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    if let Some(tok) = ctx.env("ALAKIR_API_TOKEN")
+        && !tok.is_empty()
+    {
+        headers.insert("authorization".to_string(), format!("Bearer {tok}"));
+    }
+
+    let eff_id = state.alloc_effect(PendingEffect::SpawnJob {
+        run_id: run_id.to_string(),
+    });
+    cmds.push(Cmd::HttpFetch {
+        id: eff_id,
+        method: "POST".into(),
+        url,
+        headers,
+        body,
+        timeout_ms: Some(15_000),
+        detached: false,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_job_done(
+    state: &mut SessionState,
+    run_id: String,
+    reply: String,
+    claude_session_id: Option<String>,
+    session_cas: Option<String>,
+    error: Option<String>,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+        ctx.debug(format!("ignoring stale JobDone for run {run_id}"));
+        return;
+    }
+    if let Some(sid) = claude_session_id
+        && !sid.is_empty()
+    {
+        state.claude_session_id = Some(sid);
+    }
+    if let Some(cas) = session_cas
+        && !cas.is_empty()
+    {
+        state.session_cas = Some(cas);
+    }
+    finish_run(state, run_id, reply, error, ctx, cmds);
+}
+
+fn finish_run(
+    state: &mut SessionState,
+    run_id: String,
+    reply: String,
+    error: Option<String>,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    state.active = None;
+    state.updated_at_ms = ctx.now_ms();
+    cmds.push(Cmd::cancel_alarm(watchdog_tag(&run_id)));
+
+    let (role, text_out) = match error {
+        Some(err) => (TurnRole::Error, format!("Error: {err}")),
+        None => (TurnRole::Assistant, reply),
+    };
+    state.turns.push(Turn {
+        role,
+        author: "djinn".to_string(),
+        text: text_out.clone(),
+        at_ms: ctx.now_ms(),
+        run_id: Some(run_id.clone()),
+    });
+
+    if state.reply_to_slack
+        && !state.channel.is_empty()
+        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
+        && !token.is_empty()
+    {
+        let body = serde_json::to_vec(&crate::slack::PostMessageBody {
+            channel: &state.channel,
+            thread_ts: &state.thread_ts,
+            text: &text_out,
+        })
+        .unwrap_or_default();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        );
+        headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        let eff_id = state.alloc_effect(PendingEffect::PostSlackReply {
+            run_id: run_id.clone(),
+        });
+        cmds.push(Cmd::HttpFetch {
+            id: eff_id,
+            method: "POST".into(),
+            url: "https://slack.com/api/chat.postMessage".into(),
+            headers,
+            body,
+            timeout_ms: Some(10_000),
+            detached: false,
+        });
+    }
+
+    // Drain any queued messages into a single coalesced follow-up turn.
+    if !state.queue.is_empty() {
+        let queued = std::mem::take(&mut state.queue);
+        let mut prompt_parts = Vec::with_capacity(queued.len());
+        for q in queued {
+            prompt_parts.push(q.text.clone());
+            state.turns.push(Turn {
+                role: TurnRole::User,
+                author: q.user,
+                text: q.text,
+                at_ms: q.at_ms,
+                run_id: None,
+            });
+        }
+        let coalesced = prompt_parts.join("\n\n");
+        start_turn(state, coalesced, ctx, cmds);
+    }
+
+    emit_index_upsert(state, ctx, cmds);
+}
+
+fn emit_index_upsert(state: &SessionState, ctx: &Ctx, cmds: &mut Vec<Cmd>) {
+    let target = ObjectKey::new(worker_name(ctx), INDEX_CLASS, INDEX_ID);
+    let payload = serde_json::to_vec(&IndexMsg::Upsert(state.summary())).unwrap_or_default();
+    cmds.push(Cmd::cast_do(target, payload));
+}
+
+fn worker_name(ctx: &Ctx) -> String {
+    ctx.self_key()
+        .map(|k| k.worker.clone())
+        .or_else(|| ctx.env("DJINN_WORKER_NAME").map(String::from))
+        .unwrap_or_else(|| WORKER_NAME_DEFAULT.to_string())
+}
+
+fn watchdog_tag(run_id: &str) -> String {
+    format!("watchdog:{run_id}")
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let first_line = s.lines().next().unwrap_or("");
+    let mut out: String = first_line.chars().take(max_chars).collect();
+    if first_line.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use alakir_sdk::TestHarness;
+
+    use super::*;
+
+    fn test_harness() -> TestHarness<SessionActor> {
+        let mut h = TestHarness::<SessionActor>::new();
+        h.self_key = Some(ObjectKey::new("djinn", "Session", "C1:1700.1"));
+        h.env.insert("SLACK_BOT_TOKEN".into(), "xoxb-test".into());
+        h.env.insert("ALAKIR_API_TOKEN".into(), "tok-123".into());
+        h
+    }
+
+    fn cast_msg(msg: &SessionMsg) -> Msg {
+        Msg::Cast {
+            from: None,
+            payload: serde_json::to_vec(msg).unwrap(),
+        }
+    }
+
+    #[test]
+    fn full_turn_queue_coalesce_and_dedupe() {
+        let mut h = test_harness();
+
+        // 1. First user message puts turn input into CAS and sets watchdog alarm.
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "Ev1".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "hello".into(),
+            reply_to_slack: true,
+        }));
+        assert_eq!(h.state.status(), SessionStatus::Running);
+        let (cas_eff_id, run_id) = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CasPut { id, data } => {
+                    let ti: TurnInput = serde_json::from_slice(data).unwrap();
+                    assert_eq!(ti.prompt, "hello");
+                    Some((*id, ti.run_id))
+                }
+                _ => None,
+            })
+            .expect("expected CasPut");
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::SetAlarm { .. })));
+
+        // Duplicate event_id is ignored.
+        let dup = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "Ev1".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "hello".into(),
+            reply_to_slack: true,
+        }));
+        assert!(dup.is_empty());
+
+        // 2. CAS put succeeds -> spawns runner job via POST /v1/jobs/run/djinn-runner.
+        let cmds = h.send(Msg::EffectResult {
+            id: cas_eff_id,
+            result: EffectOutput::CasPutOk {
+                digest: "sha256:aaa".into(),
+            },
+        });
+        let spawn_eff_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::HttpFetch { id, url, body, .. } => {
+                    assert!(url.ends_with("/v1/jobs/run/djinn-runner"));
+                    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(v["env"]["INPUT_CAS"], "sha256:aaa");
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("expected job spawn HttpFetch");
+        h.send(Msg::EffectResult {
+            id: spawn_eff_id,
+            result: EffectOutput::Http {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: b"{}".to_vec(),
+            },
+        });
+
+        // 3. Two messages arrive while Running -> queued.
+        h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "Ev2".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "also check tests".into(),
+            reply_to_slack: true,
+        }));
+        h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "Ev3".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U2".into(),
+            text: "and clippy".into(),
+            reply_to_slack: true,
+        }));
+        assert_eq!(h.state.queue.len(), 2);
+
+        // 4. JobDone arrives -> replies to Slack + coalesces queued messages into turn 2.
+        let cmds = h.send(cast_msg(&SessionMsg::JobDone {
+            run_id: run_id.clone(),
+            reply: "hi there".into(),
+            claude_session_id: Some("cs-1".into()),
+            session_cas: Some("sha256:bbb".into()),
+            error: None,
+        }));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
+        )));
+        assert_eq!(h.state.claude_session_id.as_deref(), Some("cs-1"));
+        assert_eq!(h.state.session_cas.as_deref(), Some("sha256:bbb"));
+        assert!(h.state.queue.is_empty());
+        assert_eq!(h.state.status(), SessionStatus::Running);
+
+        // Verify coalesced TurnInput carries prior session_id and session_cas.
+        let next_input: TurnInput = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CasPut { data, .. } => Some(serde_json::from_slice(data).unwrap()),
+                _ => None,
+            })
+            .expect("expected next CasPut");
+        assert_eq!(next_input.prompt, "also check tests\n\nand clippy");
+        assert_eq!(next_input.claude_session_id.as_deref(), Some("cs-1"));
+        assert_eq!(next_input.session_cas.as_deref(), Some("sha256:bbb"));
+    }
+
+    #[test]
+    fn watchdog_recovers_wedged_session() {
+        let mut h = test_harness();
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "Ev1".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "hang".into(),
+            reply_to_slack: true,
+        }));
+        let alarm_tag = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::SetAlarm { tag, .. } => Some(tag.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+        let cmds = h.send(Msg::Alarm {
+            tag: alarm_tag,
+            fired_at_ms: h.now_ms + DEFAULT_WATCHDOG_MS,
+        });
+        assert_eq!(h.state.status(), SessionStatus::Idle);
+        assert_eq!(h.state.turns.last().unwrap().role, TurnRole::Error);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
+        )));
+    }
+}

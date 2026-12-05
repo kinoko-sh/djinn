@@ -1,0 +1,13 @@
+[package]
+name = "djinn-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ephemeral Alakir Job runner for Djinn (ALAKIR_SOCK + pluggable agent harnesses)"
+
+[dependencies]
+base64 = { workspace = true }
+ciborium = { workspace = true }
+djinn-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
