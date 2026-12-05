@@ -262,7 +262,9 @@
         in
         {
           fmt = e.craneLib.cargoFmt {
-            src = e.craneLib.cleanCargoSource ./.;
+            pname = "djinn";
+            version = "0.1.0";
+            src = e.commonArgs.src;
           };
           clippy = e.craneLib.cargoClippy (
             e.commonArgs
