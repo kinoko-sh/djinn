@@ -139,7 +139,7 @@
                 DJINN_WORKER_NAME = "djinn";
                 DJINN_RUNNER_JOB = "djinn-runner";
                 DJINN_HARNESS = "claude";
-                ALAKIR_API_URL = "http://127.0.0.1:7400";
+                ALAKIR_API_URL = "http://127.0.0.1:7400,http://10.20.1.10:7400,http://10.20.1.11:7400,http://10.20.1.12:7400";
               };
               secret_env = {
                 SLACK_SIGNING_SECRET = "djinn/slack_signing_secret";
@@ -177,6 +177,9 @@
                 egress = [
                   "slack.com"
                   "127.0.0.1"
+                  "10.20.1.10"
+                  "10.20.1.11"
+                  "10.20.1.12"
                 ];
               };
             };

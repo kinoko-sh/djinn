@@ -38,9 +38,17 @@ struct ActiveRun {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PendingEffect {
-    StoreTurnInput { run_id: String },
-    SpawnJob { run_id: String },
-    PostSlackReply { run_id: String },
+    StoreTurnInput {
+        run_id: String,
+    },
+    SpawnJob {
+        run_id: String,
+        input_cas: String,
+        url_idx: usize,
+    },
+    PostSlackReply {
+        run_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -333,7 +341,7 @@ fn handle_effect_result(
                     if let Some(active) = state.active.as_mut() {
                         active.phase = RunPhase::SpawningJob;
                     }
-                    spawn_runner_job(state, &run_id, &digest, ctx, cmds);
+                    spawn_runner_job(state, &run_id, &digest, 0, ctx, cmds);
                 }
                 EffectOutput::CasErr(e) => {
                     finish_run(
@@ -357,7 +365,11 @@ fn handle_effect_result(
                 }
             }
         }
-        PendingEffect::SpawnJob { run_id } => {
+        PendingEffect::SpawnJob {
+            run_id,
+            input_cas,
+            url_idx,
+        } => {
             if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
                 return;
             }
@@ -368,6 +380,15 @@ fn handle_effect_result(
                     }
                 }
                 EffectOutput::Http { status, body, .. } => {
+                    let urls = api_urls(ctx);
+                    if status == 503 && url_idx + 1 < urls.len() {
+                        ctx.info(format!(
+                            "api node {url_idx} returned 503, retrying leader failover against node {}",
+                            url_idx + 1
+                        ));
+                        spawn_runner_job(state, &run_id, &input_cas, url_idx + 1, ctx, cmds);
+                        return;
+                    }
                     let msg = String::from_utf8_lossy(&body);
                     finish_run(
                         state,
@@ -379,6 +400,15 @@ fn handle_effect_result(
                     );
                 }
                 EffectOutput::HttpErr(e) => {
+                    let urls = api_urls(ctx);
+                    if url_idx + 1 < urls.len() {
+                        ctx.info(format!(
+                            "api node {url_idx} errored ({e}), retrying against node {}",
+                            url_idx + 1
+                        ));
+                        spawn_runner_job(state, &run_id, &input_cas, url_idx + 1, ctx, cmds);
+                        return;
+                    }
                     finish_run(
                         state,
                         run_id,
@@ -406,17 +436,30 @@ fn handle_effect_result(
     }
 }
 
+fn api_urls(ctx: &Ctx) -> Vec<String> {
+    let raw = ctx.env("ALAKIR_API_URL").unwrap_or(DEFAULT_ALAKIR_API_URL);
+    let urls: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if urls.is_empty() {
+        vec![DEFAULT_ALAKIR_API_URL.to_string()]
+    } else {
+        urls
+    }
+}
+
 fn spawn_runner_job(
     state: &mut SessionState,
     run_id: &str,
     input_cas: &str,
+    url_idx: usize,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
-    let api_base = ctx
-        .env("ALAKIR_API_URL")
-        .unwrap_or(DEFAULT_ALAKIR_API_URL)
-        .trim_end_matches('/');
+    let urls = api_urls(ctx);
+    let api_base = &urls[url_idx.min(urls.len() - 1)];
     let job_name = ctx.env("DJINN_RUNNER_JOB").unwrap_or(RUNNER_JOB_NAME);
     let url = format!("{api_base}/v1/jobs/run/{job_name}");
 
@@ -437,6 +480,8 @@ fn spawn_runner_job(
 
     let eff_id = state.alloc_effect(PendingEffect::SpawnJob {
         run_id: run_id.to_string(),
+        input_cas: input_cas.to_string(),
+        url_idx,
     });
     cmds.push(Cmd::HttpFetch {
         id: eff_id,
@@ -744,5 +789,63 @@ mod tests {
             c,
             Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
         )));
+    }
+
+    #[test]
+    fn spawn_job_fails_over_on_503_not_leader() {
+        let mut h = test_harness();
+        h.env.insert(
+            "ALAKIR_API_URL".into(),
+            "http://127.0.0.1:7400,http://10.20.1.10:7400".into(),
+        );
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "Ev1".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "hi".into(),
+            reply_to_slack: false,
+        }));
+        let cas_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CasPut { id, .. } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+
+        let cmds = h.send(Msg::EffectResult {
+            id: cas_id,
+            result: EffectOutput::CasPutOk {
+                digest: "sha256:aaa".into(),
+            },
+        });
+        let (eff1, url1) = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::HttpFetch { id, url, .. } => Some((*id, url.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(url1, "http://127.0.0.1:7400/v1/jobs/run/djinn-runner");
+
+        // Follower returns 503 not leader -> retries against next node.
+        let cmds = h.send(Msg::EffectResult {
+            id: eff1,
+            result: EffectOutput::Http {
+                status: 503,
+                headers: BTreeMap::new(),
+                body: br#"{"error":"not leader"}"#.to_vec(),
+            },
+        });
+        assert_eq!(h.state.status(), SessionStatus::Running);
+        let url2 = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::HttpFetch { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .expect("expected failover HttpFetch");
+        assert_eq!(url2, "http://10.20.1.10:7400/v1/jobs/run/djinn-runner");
     }
 }
