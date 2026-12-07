@@ -43,6 +43,17 @@ pub enum SessionMsg {
     },
     /// Live mid-turn progress update emitted by the runner's `progress` MCP tool.
     Progress { run_id: String, text: String },
+    /// Interactive question with clickable option buttons (Slack Block Kit + Web UI).
+    AskOptions {
+        run_id: String,
+        question: String,
+        options: Vec<String>,
+    },
+    /// Abort the currently active run (and clear queued follow-ups).
+    Cancel {
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// Records a spawned child session ID on the parent session for UI visibility.
     RegisterChild { child_id: String },
     /// Delivered by a child `Session` DO to its parent `Session` DO upon completion.
@@ -299,6 +310,13 @@ pub struct SessionSummary {
     pub children: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    pub question: String,
+    pub options: Vec<String>,
+    pub asked_at_ms: u64,
+}
+
 /// Full read-only snapshot returned by `SessionQuery::Snapshot` for the HTML/JSON UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -321,4 +339,6 @@ pub struct SessionSnapshot {
     pub parent_session_id: Option<String>,
     #[serde(default)]
     pub children: Vec<String>,
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
 }

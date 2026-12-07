@@ -1595,10 +1595,26 @@ function renderSessionDetail(c) {
     : `${ganttHtml}
        <div class="turns">
          ${turnsHtml || `<div class="empty-box">No turns yet.</div>`}
+         ${s.pending_question ? `
+           <div class="panel" style="margin-bottom:0;border-color:rgba(27,79,216,0.45)">
+             <div class="panel-head" style="background-image:var(--dither-accent);padding:7px 13px">
+               <span class="panel-title" style="font-size:12px;color:var(--accent)">Awaiting Your Selection</span>
+               <span class="panel-meta">${esc(clockTime(s.pending_question.asked_at_ms))}</span>
+             </div>
+             <div class="panel-body">
+               <div class="turn-body" style="padding:0 0 12px">${renderMarkdown(s.pending_question.question)}</div>
+               <div style="display:flex;flex-wrap:wrap;gap:8px">
+                 ${(s.pending_question.options || []).map((opt, idx) => {
+                   const primary = idx === 0 && opt.toLowerCase().includes('recommended');
+                   return `<button class="btn btn-sm ${primary ? 'btn-ink' : ''}" onclick="answerPendingOption(${idx})">${esc(opt)}</button>`;
+                 }).join('')}
+               </div>
+             </div>
+           </div>` : ''}
          ${s.status === 'running' ? `
-           <div style="display:flex;align-items:center;gap:9px;padding:10px 14px;background:var(--surface);border:1px solid rgba(27,79,216,0.34);border-radius:3px;font-family:var(--mono);font-size:12px;color:var(--accent)">
-             <span class="dot dot-run"></span>
-             <span>Runner job executing (run ${esc((s.active_run_id || '').slice(0, 8))}) · auto-polling…</span>
+           <div style="display:flex;align-items:center;justify-content:space-between;gap:9px;padding:10px 14px;background:var(--surface);border:1px solid rgba(27,79,216,0.34);border-radius:3px;font-family:var(--mono);font-size:12px;color:var(--accent)">
+             <span style="display:flex;align-items:center;gap:9px"><span class="dot dot-run"></span><span>Runner job executing (run ${esc((s.active_run_id || '').slice(0, 8))}) · auto-polling…</span></span>
+             <button class="btn btn-xs btn-danger" onclick="cancelActiveRun()">Stop Run</button>
            </div>` : ''}
          ${(s.queued && s.queued.length) ? `
            <div class="panel" style="margin-bottom:0;border-color:rgba(154,91,0,0.42)">
@@ -1628,6 +1644,7 @@ function renderSessionDetail(c) {
           </div>
           <div style="display:flex;align-items:center;gap:8px">
             <span class="mono mut" style="font-size:11.5px">${fmtCost(s.total_cost_micro_usd)}</span>
+            ${s.status === 'running' ? `<button class="btn btn-sm btn-danger" onclick="cancelActiveRun()">Stop</button>` : ''}
             <button class="btn btn-sm ${STATE.showRawJson?'btn-on':''}" onclick="STATE.showRawJson=!STATE.showRawJson;render()">Snapshot JSON</button>
           </div>
         </div>
@@ -1717,6 +1734,30 @@ function renderSessionDetail(c) {
     const inp = document.getElementById('reply-input');
     if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
+}
+
+async function answerPendingOption(idx) {
+  const s = DATA.sessionCache[STATE.sessionId];
+  const opt = s && s.pending_question && s.pending_question.options && s.pending_question.options[idx];
+  if (!opt || !STATE.sessionId) return;
+  try {
+    await apiPostJson('/api/sessions/' + encodeURIComponent(STATE.sessionId) + '/messages', { text: opt });
+    toast(`Selected: ${opt}`);
+    await loadSessionSnapshot(STATE.sessionId);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Selection failed: ' + e.message); }
+}
+
+async function cancelActiveRun() {
+  if (!STATE.sessionId) return;
+  try {
+    await apiPostJson('/api/sessions/' + encodeURIComponent(STATE.sessionId) + '/cancel', {});
+    toast('Cancelled active run');
+    await loadSessionSnapshot(STATE.sessionId);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Cancel failed: ' + e.message); }
 }
 
 async function sendReply() {

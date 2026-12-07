@@ -241,10 +241,463 @@ pub struct PostMessageBody<'a> {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PostBlocksBody<'a> {
+    pub channel: &'a str,
+    pub thread_ts: &'a str,
+    pub text: &'a str,
+    pub blocks: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateMessageBody<'a> {
+    pub channel: &'a str,
+    pub ts: &'a str,
+    pub text: &'a str,
+    pub blocks: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ReactionBody<'a> {
     pub channel: &'a str,
     pub timestamp: &'a str,
     pub name: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ButtonActionValue {
+    pub session_id: String,
+    pub option: String,
+    #[serde(default)]
+    pub question: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackInteraction {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub user: Option<SlackInteractionUser>,
+    #[serde(default)]
+    pub channel: Option<SlackInteractionChannel>,
+    #[serde(default)]
+    pub message: Option<SlackInteractionMessage>,
+    #[serde(default)]
+    pub actions: Vec<SlackInteractionAction>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackInteractionUser {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackInteractionChannel {
+    #[serde(default)]
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackInteractionMessage {
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default)]
+    pub thread_ts: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackInteractionAction {
+    #[serde(default)]
+    pub action_id: String,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+pub const SLACK_CHUNK_MAX_CHARS: usize = 3_800;
+
+/// Convert standard GitHub/Claude Markdown into clean Slack `mrkdwn`.
+///
+/// - Strips fenced code block language tags (Slack prints them literally) and preserves code verbatim.
+/// - Wraps contiguous Markdown pipe tables in fenced code blocks so columns stay readable.
+/// - Converts headings (`# Title`), `**bold**`/`__bold__`, `~~strike~~`, `[text](url)`, and `- ` bullets.
+pub fn markdown_to_slack_mrkdwn(input: &str) -> String {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut in_code = false;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            out.push("```".to_string());
+            i += 1;
+            continue;
+        }
+        if in_code {
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+
+        // Detect contiguous Markdown pipe table (at least 2 rows, second row is `|---|`).
+        if is_table_row(trimmed) && i + 1 < lines.len() && is_table_separator(lines[i + 1].trim()) {
+            out.push("```".to_string());
+            while i < lines.len() && is_table_row(lines[i].trim()) {
+                out.push(lines[i].trim().to_string());
+                i += 1;
+            }
+            out.push("```".to_string());
+            continue;
+        }
+
+        if is_horizontal_rule(trimmed) {
+            out.push("───".to_string());
+            i += 1;
+            continue;
+        }
+
+        if let Some(heading) = strip_heading(trimmed) {
+            out.push(format!("*{}*", format_inline_mrkdwn(heading.trim())));
+            i += 1;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            out.push(format!("> {}", format_inline_mrkdwn(rest)));
+            i += 1;
+            continue;
+        }
+
+        // Unordered list bullets (`- ` or `* `), preserving leading indentation.
+        let indent_len = line.len() - line.trim_start().len();
+        let after_indent = &line[indent_len..];
+        if let Some(item) = after_indent
+            .strip_prefix("- ")
+            .or_else(|| after_indent.strip_prefix("* "))
+        {
+            let indent = &line[..indent_len];
+            out.push(format!("{indent}• {}", format_inline_mrkdwn(item)));
+            i += 1;
+            continue;
+        }
+
+        out.push(format_inline_mrkdwn(line));
+        i += 1;
+    }
+
+    if in_code {
+        out.push("```".to_string());
+    }
+    out.join("\n")
+}
+
+fn is_table_row(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3
+}
+
+fn is_table_separator(trimmed: &str) -> bool {
+    is_table_row(trimmed)
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+        && trimmed.contains('-')
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    trimmed.len() >= 3
+        && (trimmed.chars().all(|c| c == '-')
+            || trimmed.chars().all(|c| c == '*')
+            || trimmed.chars().all(|c| c == '_'))
+}
+
+fn strip_heading(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        trimmed[hashes..].strip_prefix(' ')
+    } else {
+        None
+    }
+}
+
+fn format_inline_mrkdwn(line: &str) -> String {
+    // Preserve inline `code` spans verbatim.
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        out.push_str(&format_inline_plain(&rest[..start]));
+        let after_open = &rest[start + 1..];
+        if let Some(end) = after_open.find('`') {
+            out.push('`');
+            out.push_str(&after_open[..end]);
+            out.push('`');
+            rest = &after_open[end + 1..];
+        } else {
+            out.push('`');
+            out.push_str(&format_inline_plain(after_open));
+            return out;
+        }
+    }
+    out.push_str(&format_inline_plain(rest));
+    out
+}
+
+fn format_inline_plain(s: &str) -> String {
+    let links = convert_md_links(s);
+    let bold1 = replace_delimited_pair(&links, "**", "*");
+    let bold2 = replace_delimited_pair(&bold1, "__", "*");
+    replace_delimited_pair(&bold2, "~~", "~")
+}
+
+fn convert_md_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open_b) = rest.find('[') {
+        out.push_str(&rest[..open_b]);
+        let after_open = &rest[open_b + 1..];
+        if let Some(close_b) = after_open.find("](") {
+            let label = &after_open[..close_b];
+            let after_mid = &after_open[close_b + 2..];
+            if let Some(close_p) = after_mid.find(')') {
+                let url = &after_mid[..close_p];
+                if !label.contains('\n')
+                    && (url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("mailto:"))
+                {
+                    out.push('<');
+                    out.push_str(url);
+                    out.push('|');
+                    out.push_str(label);
+                    out.push('>');
+                    rest = &after_mid[close_p + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_delimited_pair(s: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find(from) {
+        let after_open = &rest[start + from.len()..];
+        if let Some(end) = after_open.find(from)
+            && end > 0
+        {
+            out.push_str(&rest[..start]);
+            out.push_str(to);
+            out.push_str(&after_open[..end]);
+            out.push_str(to);
+            rest = &after_open[end + from.len()..];
+            continue;
+        }
+        out.push_str(&rest[..start + from.len()]);
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Split long Slack `mrkdwn` text into chunks <= `max_chars`, keeping fenced code blocks balanced.
+pub fn chunk_slack_text(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(200);
+    if text.chars().count() <= limit {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    let mut in_code = false;
+
+    for line in text.lines() {
+        let is_fence = line.trim() == "```";
+        let line_chars = line.chars().count();
+        // Reserve 5 chars so we can close a code fence cleanly if needed.
+        let need = if cur.is_empty() {
+            line_chars
+        } else {
+            line_chars + 1
+        };
+
+        if !cur.is_empty() && cur_chars + need + 5 > limit {
+            if in_code {
+                cur.push_str("\n```");
+            }
+            chunks.push(cur);
+            cur = String::new();
+            cur_chars = 0;
+            if in_code {
+                cur.push_str("```\n");
+                cur_chars = 4;
+            }
+        }
+
+        if line_chars + 5 > limit {
+            // Very long single line: split on char boundaries.
+            let mut piece = String::new();
+            let mut count = 0usize;
+            for ch in line.chars() {
+                piece.push(ch);
+                count += 1;
+                if count >= limit - 10 {
+                    if !cur.is_empty() {
+                        if in_code {
+                            cur.push_str("\n```");
+                        }
+                        chunks.push(cur);
+                        cur = if in_code {
+                            "```\n".to_string()
+                        } else {
+                            String::new()
+                        };
+                    }
+                    cur.push_str(&piece);
+                    if in_code {
+                        cur.push_str("\n```");
+                    }
+                    chunks.push(cur);
+                    cur = if in_code {
+                        "```\n".to_string()
+                    } else {
+                        String::new()
+                    };
+                    cur_chars = cur.chars().count();
+                    piece.clear();
+                    count = 0;
+                }
+            }
+            if !piece.is_empty() {
+                if !cur.is_empty() && !cur.ends_with('\n') {
+                    cur.push('\n');
+                    cur_chars += 1;
+                }
+                cur.push_str(&piece);
+                cur_chars += piece.chars().count();
+            }
+        } else {
+            if !cur.is_empty() && !cur.ends_with('\n') {
+                cur.push('\n');
+                cur_chars += 1;
+            }
+            cur.push_str(line);
+            cur_chars += line_chars;
+        }
+
+        if is_fence {
+            in_code = !in_code;
+        }
+    }
+
+    if !cur.is_empty() {
+        if in_code {
+            cur.push_str("\n```");
+        }
+        chunks.push(cur);
+    }
+
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max && max > 1 {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+/// Build Slack Block Kit blocks for an interactive question with clickable option buttons.
+pub fn build_options_blocks(
+    session_id: &str,
+    question: &str,
+    options: &[String],
+) -> serde_json::Value {
+    let q_mrkdwn = truncate_chars(&markdown_to_slack_mrkdwn(question), 2_900);
+    let buttons: Vec<serde_json::Value> = options
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(idx, opt)| {
+            let val = serde_json::to_string(&ButtonActionValue {
+                session_id: session_id.to_string(),
+                option: opt.clone(),
+                question: truncate_chars(question, 400),
+            })
+            .unwrap_or_default();
+            let mut btn = serde_json::json!({
+                "type": "button",
+                "action_id": format!("djinn_opt:{idx}"),
+                "text": {
+                    "type": "plain_text",
+                    "text": truncate_chars(opt, 75),
+                    "emoji": true
+                },
+                "value": val
+            });
+            if idx == 0 && opt.to_ascii_lowercase().contains("recommended") {
+                btn["style"] = serde_json::json!("primary");
+            }
+            btn
+        })
+        .collect();
+
+    serde_json::json!([
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": q_mrkdwn
+            }
+        },
+        {
+            "type": "actions",
+            "elements": buttons
+        }
+    ])
+}
+
+/// Build replacement Slack Block Kit blocks once a user clicks an option button.
+pub fn build_answered_blocks(
+    question: &str,
+    chosen: &str,
+    user_display: &str,
+) -> serde_json::Value {
+    let q_mrkdwn = truncate_chars(&markdown_to_slack_mrkdwn(question), 2_800);
+    serde_json::json!([
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": q_mrkdwn
+            }
+        },
+        {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": format!("✓ Selected *{}* by {}", chosen, user_display)
+                }
+            ]
+        }
+    ])
 }
 
 #[cfg(test)]
@@ -287,5 +740,53 @@ mod tests {
             "fix the bug"
         );
         assert_eq!(strip_leading_mention("plain message"), "plain message");
+    }
+
+    #[test]
+    fn converts_markdown_to_slack_mrkdwn() {
+        let md = "## Summary\n- **Fast** [report](https://djinn.dziban.net/pages/x) with `**raw**` code\n~~old~~\n```rust\nlet x = **not_bold**;\n```\n| A | B |\n|---|---|\n| 1 | 2 |";
+        let got = markdown_to_slack_mrkdwn(md);
+        assert!(got.contains("*Summary*"));
+        assert!(
+            got.contains("• *Fast* <https://djinn.dziban.net/pages/x|report> with `**raw**` code")
+        );
+        assert!(got.contains("~old~"));
+        assert!(got.contains("```\nlet x = **not_bold**;\n```"));
+        assert!(got.contains("```\n| A | B |\n|---|---|\n| 1 | 2 |\n```"));
+    }
+
+    #[test]
+    fn chunks_long_text_preserving_code_fences() {
+        let mut big = String::from("```\n");
+        for i in 0..30 {
+            big.push_str(&format!("line {i:02} aaaaaaaaaaaaaaaa\n"));
+        }
+        big.push_str("```");
+        let chunks = chunk_slack_text(&big, 220);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(c.chars().count() <= 220, "chunk too long: {}", c.len());
+            assert_eq!(
+                c.matches("```").count() % 2,
+                0,
+                "unbalanced code fence in chunk: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_block_kit_option_buttons() {
+        let blocks = build_options_blocks(
+            "C1:1700.1",
+            "Which **approach**?",
+            &["Option A (Recommended)".into(), "Option B".into()],
+        );
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["text"]["text"], "Which *approach*?");
+        let elems = arr[1]["elements"].as_array().unwrap();
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0]["style"], "primary");
+        assert!(elems[1].get("style").is_none());
     }
 }

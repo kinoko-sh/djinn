@@ -159,6 +159,24 @@ fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "ask_user",
+            "description": "Ask the user a question with 2 to 5 clickable option buttons in Slack and the Web UI. Use this whenever you need the user to pick between concrete options or confirm before proceeding. After calling this, end your turn with an empty or minimal note so Slack does not duplicate the question.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Clear concise question (Markdown supported)" },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 2,
+                        "maxItems": 5,
+                        "description": "2 to 5 short button labels (put recommended choice first with '(Recommended)')"
+                    }
+                },
+                "required": ["question", "options"]
+            }
+        },
+        {
             "name": "spawn_agent",
             "description": "Spawn an asynchronous sub-agent in its own durable Session DO. When it finishes, its result will automatically be delivered back to this session.",
             "inputSchema": {
@@ -337,6 +355,38 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
                 .cast_do(&ctx.worker, SESSION_CLASS, &ctx.session_id, &payload)
                 .map_err(|e| e.to_string())?;
             Ok("progress posted".into())
+        }
+        "ask_user" => {
+            let question = req_str(args, "question")?;
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(5)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if options.len() < 2 {
+                return Err("ask_user requires at least 2 non-empty options".into());
+            }
+            if ctx.session_id.is_empty() || ctx.run_id.is_empty() {
+                return Err("ask_user unavailable outside an active session run".into());
+            }
+            let payload = serde_json::to_vec(&SessionMsg::AskOptions {
+                run_id: ctx.run_id.clone(),
+                question,
+                options,
+            })
+            .map_err(|e| e.to_string())?;
+            ctx.sock
+                .cast_do(&ctx.worker, SESSION_CLASS, &ctx.session_id, &payload)
+                .map_err(|e| e.to_string())?;
+            Ok("Interactive option buttons posted to Slack and Web UI. End your turn now without repeating the question and wait for the user's selection.".into())
         }
         "spawn_agent" => {
             let prompt = req_str(args, "prompt")?;

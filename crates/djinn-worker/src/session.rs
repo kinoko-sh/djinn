@@ -13,8 +13,8 @@ use alakir_sdk::{
 };
 use djinn_proto::{
     CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID, IndexMsg,
-    QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery, SessionSnapshot, SessionStatus,
-    SessionSummary, Turn, TurnContext, TurnInput, TurnRole, WORKER_NAME_DEFAULT,
+    PendingQuestion, QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery, SessionSnapshot,
+    SessionStatus, SessionSummary, Turn, TurnContext, TurnInput, TurnRole, WORKER_NAME_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,8 @@ pub struct SessionState {
     pub children: Vec<String>,
     #[serde(default)]
     active_message_ts: Vec<String>,
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
 }
 
 impl SessionState {
@@ -130,6 +132,7 @@ impl SessionState {
             agent_name: self.agent_name.clone(),
             parent_session_id: self.parent_session_id.clone(),
             children: self.children.clone(),
+            pending_question: self.pending_question.clone(),
         }
     }
 }
@@ -186,6 +189,16 @@ impl Actor for SessionActor {
                     }
                     Ok(SessionMsg::Progress { run_id, text }) => {
                         handle_progress(&mut state, run_id, text, ctx, &mut cmds);
+                    }
+                    Ok(SessionMsg::AskOptions {
+                        run_id,
+                        question,
+                        options,
+                    }) => {
+                        handle_ask_options(&mut state, run_id, question, options, ctx, &mut cmds);
+                    }
+                    Ok(SessionMsg::Cancel { reason }) => {
+                        handle_cancel(&mut state, reason, ctx, &mut cmds);
                     }
                     Ok(SessionMsg::RegisterChild { child_id }) => {
                         if !child_id.is_empty() && !state.children.contains(&child_id) {
@@ -371,8 +384,24 @@ fn handle_user_message(
     }
     state.reply_to_slack = reply_to_slack;
     state.updated_at_ms = ctx.now_ms();
+    state.pending_question = None;
 
     let message_ts = message_ts.filter(|s| !s.is_empty());
+
+    // `!stop` or `!cancel` aborts the active run immediately instead of queueing.
+    if state.active.is_some()
+        && matches!(
+            clean_text.trim().to_ascii_lowercase().as_str(),
+            "!stop" | "!cancel"
+        )
+    {
+        if let Some(ts) = message_ts.as_deref() {
+            post_slack_reaction(state, "reactions.add", ts, "octagonal_sign", ctx, cmds);
+        }
+        handle_cancel(state, Some(format!("Cancelled by {user}")), ctx, cmds);
+        return;
+    }
+
     if let Some(ts) = message_ts.as_deref() {
         post_slack_reaction(state, "reactions.add", ts, "eyes", ctx, cmds);
     }
@@ -693,6 +722,58 @@ fn handle_progress(
     emit_index_upsert(state, ctx, cmds);
 }
 
+fn handle_ask_options(
+    state: &mut SessionState,
+    run_id: String,
+    question: String,
+    options: Vec<String>,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    let q = question.trim();
+    let clean_opts: Vec<String> = options
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect();
+    if q.is_empty() || clean_opts.len() < 2 {
+        return;
+    }
+    if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+        return;
+    }
+    state.updated_at_ms = ctx.now_ms();
+    state.pending_question = Some(PendingQuestion {
+        question: q.to_string(),
+        options: clean_opts.clone(),
+        asked_at_ms: ctx.now_ms(),
+    });
+    post_slack_options(state, &run_id, q, &clean_opts, ctx, cmds);
+    emit_index_upsert(state, ctx, cmds);
+}
+
+fn handle_cancel(
+    state: &mut SessionState,
+    reason: Option<String>,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    state.queue.clear();
+    let Some(active) = state.active.clone() else {
+        return;
+    };
+    finish_run(
+        state,
+        active.run_id,
+        String::new(),
+        Some(reason.unwrap_or_else(|| "Cancelled by user".into())),
+        RunMetrics::default(),
+        ctx,
+        cmds,
+    );
+}
+
 fn post_slack_message(
     state: &mut SessionState,
     run_id: &str,
@@ -705,10 +786,57 @@ fn post_slack_message(
         && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
         && !token.is_empty()
     {
-        let body = serde_json::to_vec(&crate::slack::PostMessageBody {
+        let mrkdwn = crate::slack::markdown_to_slack_mrkdwn(text);
+        let chunks = crate::slack::chunk_slack_text(&mrkdwn, crate::slack::SLACK_CHUNK_MAX_CHARS);
+        for chunk in chunks {
+            let body = serde_json::to_vec(&crate::slack::PostMessageBody {
+                channel: &state.channel,
+                thread_ts: &state.thread_ts,
+                text: &chunk,
+            })
+            .unwrap_or_default();
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            );
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            let eff_id = state.alloc_effect(PendingEffect::PostSlackReply {
+                run_id: run_id.to_string(),
+            });
+            cmds.push(Cmd::HttpFetch {
+                id: eff_id,
+                method: "POST".into(),
+                url: "https://slack.com/api/chat.postMessage".into(),
+                headers,
+                body,
+                timeout_ms: Some(10_000),
+                detached: false,
+            });
+        }
+    }
+}
+
+fn post_slack_options(
+    state: &mut SessionState,
+    run_id: &str,
+    question: &str,
+    options: &[String],
+    ctx: &Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    if state.reply_to_slack
+        && !state.channel.is_empty()
+        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
+        && !token.is_empty()
+    {
+        let blocks = crate::slack::build_options_blocks(&state.id, question, options);
+        let fallback = crate::slack::markdown_to_slack_mrkdwn(question);
+        let body = serde_json::to_vec(&crate::slack::PostBlocksBody {
             channel: &state.channel,
             thread_ts: &state.thread_ts,
-            text,
+            text: &fallback,
+            blocks,
         })
         .unwrap_or_default();
         let mut headers = BTreeMap::new();
@@ -790,18 +918,22 @@ fn finish_run(
         Some(err) => (TurnRole::Error, format!("Error: {err}")),
         None => (TurnRole::Assistant, reply.clone()),
     };
-    state.turns.push(Turn {
-        role,
-        author: "djinn".to_string(),
-        text: text_out.clone(),
-        at_ms: ctx.now_ms(),
-        run_id: Some(run_id.clone()),
-        cost_micro_usd: metrics.cost_micro_usd,
-        num_turns: metrics.num_turns,
-        duration_ms: metrics.duration_ms,
-    });
+    let skip_empty_after_question =
+        error.is_none() && state.pending_question.is_some() && text_out.trim().is_empty();
+    if !skip_empty_after_question {
+        state.turns.push(Turn {
+            role,
+            author: "djinn".to_string(),
+            text: text_out.clone(),
+            at_ms: ctx.now_ms(),
+            run_id: Some(run_id.clone()),
+            cost_micro_usd: metrics.cost_micro_usd,
+            num_turns: metrics.num_turns,
+            duration_ms: metrics.duration_ms,
+        });
 
-    post_slack_message(state, &run_id, &text_out, ctx, cmds);
+        post_slack_message(state, &run_id, &text_out, ctx, cmds);
+    }
 
     let done_emoji = if error.is_some() {
         "x"
@@ -1289,5 +1421,71 @@ mod tests {
             })
             .expect("expected ChildDone cast to parent");
         assert!(matches!(child_cast, SessionMsg::ChildDone { reply, .. } if reply == "all clean"));
+    }
+
+    #[test]
+    fn ask_options_posts_block_kit_and_cancel_aborts_run() {
+        let mut h = test_harness();
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "EvOpt1".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            message_ts: Some("1700.1".into()),
+            user: "U1".into(),
+            text: "deploy?".into(),
+            reply_to_slack: true,
+            only_if_active: false,
+            agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
+        }));
+        let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
+        let run_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CasPut { data, .. } => {
+                    let ti: TurnInput = serde_json::from_slice(data).unwrap();
+                    Some(ti.run_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        // AskOptions stores pending_question and posts Block Kit buttons.
+        let opt_cmds = h.send(cast_msg(&SessionMsg::AskOptions {
+            run_id: run_id.clone(),
+            question: "Deploy **now**?".into(),
+            options: vec!["Yes (Recommended)".into(), "Not yet".into()],
+        }));
+        assert!(h.state.pending_question.is_some());
+        assert!(opt_cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, body, .. }
+                if url == "https://slack.com/api/chat.postMessage"
+                    && std::str::from_utf8(body).unwrap_or("").contains("\"blocks\"")
+        )));
+
+        // `!stop` cancels the active run immediately instead of queueing.
+        let stop_cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "EvStop".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            message_ts: Some("1700.2".into()),
+            user: "U1".into(),
+            text: "!stop".into(),
+            reply_to_slack: true,
+            only_if_active: true,
+            agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
+        }));
+        assert_eq!(h.state.status(), SessionStatus::Idle);
+        assert!(h.state.pending_question.is_none());
+        assert!(h.state.queue.is_empty());
+        assert!(
+            stop_cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::CancelAlarm { .. }))
+        );
     }
 }

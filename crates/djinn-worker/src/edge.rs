@@ -13,8 +13,8 @@ use djinn_proto::{
 use serde::{Deserialize, Serialize};
 
 use crate::slack::{
-    SlackEnvelope, ct_eq, header_ci, hex_encode, hmac_sha256, strip_leading_mention,
-    verify_slack_request,
+    ButtonActionValue, SlackEnvelope, SlackInteraction, UpdateMessageBody, build_answered_blocks,
+    ct_eq, header_ci, hex_encode, hmac_sha256, strip_leading_mention, verify_slack_request,
 };
 use crate::ui::{UI_HTML, percent_encode_path, render_login};
 
@@ -115,6 +115,9 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
             vec![Cmd::reply_http(req.id, HttpResponse::text(200, "ok"))],
         ),
         ("POST", "/slack/events") => (state.clone(), handle_slack_events(&req, &worker, ctx)),
+        ("POST", "/slack/interactions") => {
+            (state.clone(), handle_slack_interactions(&req, &worker, ctx))
+        }
         ("GET", "/login") => (
             state.clone(),
             vec![Cmd::reply_http(
@@ -238,6 +241,27 @@ fn handle_authed_http(
             (
                 state.clone(),
                 handle_api_message(&req, worker, Some(session_id), ctx),
+            )
+        }
+        ("POST", path) if path.starts_with("/api/sessions/") && path.ends_with("/cancel") => {
+            let inner = path
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/cancel");
+            let session_id = percent_decode(inner);
+            let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
+            let payload = serde_json::to_vec(&SessionMsg::Cancel {
+                reason: Some("Cancelled from UI".into()),
+            })
+            .unwrap_or_default();
+            (
+                state.clone(),
+                vec![
+                    Cmd::cast_do(target, payload),
+                    Cmd::reply_http(
+                        req.id,
+                        HttpResponse::json(202, &serde_json::json!({ "ok": true })),
+                    ),
+                ],
             )
         }
 
@@ -727,6 +751,135 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
     cmds
 }
 
+fn handle_slack_interactions(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cmd> {
+    let Some(secret) = ctx.env("SLACK_SIGNING_SECRET") else {
+        ctx.error("SLACK_SIGNING_SECRET not configured");
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(500, "SLACK_SIGNING_SECRET not configured"),
+        )];
+    };
+    if let Err(reason) = verify_slack_request(secret, &req.headers, &req.body, ctx.now_ms()) {
+        ctx.warn(format!("rejected slack interaction: {reason}"));
+        return vec![Cmd::reply_http(req.id, HttpResponse::text(401, reason))];
+    }
+
+    let fields = parse_form_urlencoded(&req.body);
+    let Some(raw_payload) = fields.get("payload") else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(400, "missing payload"),
+        )];
+    };
+    let interaction: SlackInteraction = match serde_json::from_str(raw_payload) {
+        Ok(v) => v,
+        Err(e) => {
+            return vec![Cmd::reply_http(
+                req.id,
+                HttpResponse::text(400, format!("invalid interaction payload: {e}")),
+            )];
+        }
+    };
+
+    let mut cmds = Vec::new();
+    if interaction.kind == "block_actions"
+        && let Some(action) = interaction.actions.first()
+        && let Some(val_str) = action.value.as_deref()
+        && let Ok(val) = serde_json::from_str::<ButtonActionValue>(val_str)
+        && !val.session_id.is_empty()
+        && !val.option.is_empty()
+    {
+        let user_id = interaction
+            .user
+            .as_ref()
+            .map(|u| {
+                if !u.username.is_empty() {
+                    u.username.clone()
+                } else if !u.name.is_empty() {
+                    u.name.clone()
+                } else {
+                    u.id.clone()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "slack-user".into());
+        let user_mention = interaction
+            .user
+            .as_ref()
+            .filter(|u| !u.id.is_empty())
+            .map(|u| format!("<@{}>", u.id))
+            .unwrap_or_else(|| user_id.clone());
+
+        let channel_id = interaction
+            .channel
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        let msg_ts = interaction
+            .message
+            .as_ref()
+            .map(|m| m.ts.clone())
+            .unwrap_or_default();
+        let thread_ts = interaction
+            .message
+            .as_ref()
+            .and_then(|m| m.thread_ts.clone())
+            .unwrap_or_else(|| msg_ts.clone());
+
+        let msg = SessionMsg::UserMessage {
+            event_id: format!("action:{}:{}:{}", val.session_id, msg_ts, ctx.now_ms()),
+            channel: channel_id.clone(),
+            thread_ts,
+            user: user_id,
+            text: val.option.clone(),
+            reply_to_slack: true,
+            only_if_active: false,
+            agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
+            message_ts: None,
+        };
+        let target = ObjectKey::new(worker, SESSION_CLASS, val.session_id);
+        let payload = serde_json::to_vec(&msg).unwrap_or_default();
+        cmds.push(Cmd::cast_do(target, payload));
+
+        // Update the interactive Slack message in place to lock in the selection.
+        if !channel_id.is_empty()
+            && !msg_ts.is_empty()
+            && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
+            && !token.is_empty()
+        {
+            let blocks = build_answered_blocks(&val.question, &val.option, &user_mention);
+            let fallback = format!("Selected: {}", val.option);
+            let body = serde_json::to_vec(&UpdateMessageBody {
+                channel: &channel_id,
+                ts: &msg_ts,
+                text: &fallback,
+                blocks,
+            })
+            .unwrap_or_default();
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            );
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            cmds.push(Cmd::HttpFetch {
+                id: 0,
+                method: "POST".into(),
+                url: "https://slack.com/api/chat.update".into(),
+                headers,
+                body,
+                timeout_ms: Some(5_000),
+                detached: true,
+            });
+        }
+    }
+
+    cmds.push(Cmd::reply_http(req.id, HttpResponse::text(200, "ok")));
+    cmds
+}
+
 fn handle_api_message(
     req: &HttpRequest,
     worker: &str,
@@ -1184,5 +1337,56 @@ mod tests {
             .insert("authorization".into(), "Bearer secret-tok".into());
         let cmds = h.send(Msg::Http(api_req));
         assert!(cmds.iter().any(|c| matches!(c, Cmd::CastDo { .. })));
+    }
+
+    #[test]
+    fn slack_button_interaction_routes_choice_and_updates_message() {
+        let mut h = TestHarness::<EdgeWorker>::new();
+        h.now_ms = 1_700_000_000_000;
+        h.env.insert("SLACK_SIGNING_SECRET".into(), "sec".into());
+        h.env.insert("SLACK_BOT_TOKEN".into(), "xoxb-test".into());
+
+        let action_val = serde_json::to_string(&ButtonActionValue {
+            session_id: "C42:1700.1".into(),
+            option: "Yes (Recommended)".into(),
+            question: "Deploy now?".into(),
+        })
+        .unwrap();
+        let payload_json = serde_json::json!({
+            "type": "block_actions",
+            "user": { "id": "U7", "username": "marce" },
+            "channel": { "id": "C42" },
+            "message": { "ts": "1700.9", "thread_ts": "1700.1" },
+            "actions": [{ "action_id": "djinn_opt:0", "value": action_val }]
+        })
+        .to_string();
+        let body = format!("payload={}", percent_encode_path(&payload_json)).into_bytes();
+        let ts = "1700000000";
+        let mut req = HttpRequest::post(1, "/slack/interactions", body.clone());
+        req.headers
+            .insert("x-slack-request-timestamp".into(), ts.into());
+        req.headers.insert(
+            "x-slack-signature".into(),
+            compute_slack_signature("sec", ts, &body),
+        );
+
+        let cmds = h.send(Msg::Http(req));
+        let (target, payload) = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CastDo { target, payload } => Some((target, payload)),
+                _ => None,
+            })
+            .expect("expected CastDo to Session");
+        assert_eq!(target, &ObjectKey::new("djinn", "Session", "C42:1700.1"));
+        let msg: SessionMsg = serde_json::from_slice(payload).unwrap();
+        assert!(matches!(
+            msg,
+            SessionMsg::UserMessage { text, .. } if text == "Yes (Recommended)"
+        ));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, detached: true, .. } if url == "https://slack.com/api/chat.update"
+        )));
     }
 }
