@@ -45,6 +45,9 @@ fn main() -> ExitCode {
                     claude_session_id: None,
                     session_cas: None,
                     error: Some(err_msg),
+                    cost_micro_usd: None,
+                    num_turns: None,
+                    duration_ms: None,
                 };
                 if let Err(e) = send_job_done(&sock, &worker, &session_id, &msg) {
                     eprintln!("djinn-runner: failed to cast error JobDone: {e}");
@@ -114,6 +117,9 @@ fn run_turn(
         claude_session_id: out.claude_session_id,
         session_cas: new_session_cas,
         error: None,
+        cost_micro_usd: out.cost_micro_usd,
+        num_turns: out.num_turns,
+        duration_ms: out.duration_ms,
     };
     Ok((input.worker_name, input.session_id, msg))
 }

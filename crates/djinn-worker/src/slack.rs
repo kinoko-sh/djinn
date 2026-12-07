@@ -207,6 +207,8 @@ pub struct SlackEvent {
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
+    pub channel_type: Option<String>,
+    #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
     pub text: Option<String>,

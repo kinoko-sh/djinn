@@ -315,17 +315,27 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
         && ev.subtype.is_none()
         && let (Some(channel), Some(ts), Some(raw_text)) = (ev.channel, ev.ts, ev.text)
     {
+        let is_dm = ev.channel_type.as_deref() == Some("im") || channel.starts_with('D');
+        let is_mention = ev.kind == "app_mention";
+        // In channels (non-DM), top-level messages without @mention are ignored;
+        // replies inside a thread are routed with `only_if_active = true` so Djinn
+        // responds automatically in threads it already joined without re-tagging.
+        let should_route = is_mention || is_dm || ev.thread_ts.is_some();
+        let only_if_active = !is_mention && !is_dm;
+
         let text = strip_leading_mention(&raw_text);
-        if !text.is_empty() {
+        if should_route && !text.is_empty() {
+            let dedupe_id = format!("{channel}:{ts}");
             let thread_ts = ev.thread_ts.unwrap_or(ts);
             let session_id = format!("{channel}:{thread_ts}");
             let msg = SessionMsg::UserMessage {
-                event_id: env.event_id.unwrap_or_else(|| ctx.uuid_v4()),
+                event_id: dedupe_id,
                 channel,
                 thread_ts,
                 user: ev.user.unwrap_or_else(|| "slack-user".into()),
                 text,
                 reply_to_slack: true,
+                only_if_active,
             };
             let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
             let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -382,6 +392,7 @@ fn handle_api_message(
         user: body.user.unwrap_or_else(|| "web".into()),
         text,
         reply_to_slack: false,
+        only_if_active: false,
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -546,7 +557,58 @@ mod tests {
         assert_eq!(target, &ObjectKey::new("djinn", "Session", "C42:1700.1"));
         let msg: SessionMsg = serde_json::from_slice(payload).unwrap();
         match msg {
-            SessionMsg::UserMessage { text, .. } => assert_eq!(text, "run tests"),
+            SessionMsg::UserMessage {
+                event_id,
+                text,
+                only_if_active,
+                ..
+            } => {
+                assert_eq!(event_id, "C42:1700.5");
+                assert_eq!(text, "run tests");
+                assert!(!only_if_active);
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        // 3. Top-level channel message without @mention is ignored (no CastDo).
+        let ch_top = br#"{"type":"event_callback","event_id":"Ev100","event":{"type":"message","channel":"C42","channel_type":"channel","user":"U7","text":"random chatter","ts":"1700.6"}}"#;
+        let mut req = HttpRequest::post(3, "/slack/events", ch_top.to_vec());
+        req.headers
+            .insert("x-slack-request-timestamp".into(), ts.into());
+        req.headers.insert(
+            "x-slack-signature".into(),
+            compute_slack_signature("sec", ts, ch_top),
+        );
+        let cmds = h.send(Msg::Http(req));
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::CastDo { .. })));
+
+        // 4. Untagged channel thread reply routes with `only_if_active = true` and same ts dedupe key.
+        let ch_reply = br#"{"type":"event_callback","event_id":"Ev101","event":{"type":"message","channel":"C42","channel_type":"channel","user":"U7","text":"follow up","ts":"1700.7","thread_ts":"1700.1"}}"#;
+        let mut req = HttpRequest::post(4, "/slack/events", ch_reply.to_vec());
+        req.headers
+            .insert("x-slack-request-timestamp".into(), ts.into());
+        req.headers.insert(
+            "x-slack-signature".into(),
+            compute_slack_signature("sec", ts, ch_reply),
+        );
+        let cmds = h.send(Msg::Http(req));
+        let payload = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CastDo { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .expect("expected CastDo for thread reply");
+        let msg: SessionMsg = serde_json::from_slice(payload).unwrap();
+        match msg {
+            SessionMsg::UserMessage {
+                event_id,
+                only_if_active,
+                ..
+            } => {
+                assert_eq!(event_id, "C42:1700.7");
+                assert!(only_if_active);
+            }
             other => panic!("unexpected msg: {other:?}"),
         }
     }

@@ -14,6 +14,9 @@ pub struct TurnOutput {
     pub reply: String,
     pub claude_session_id: Option<String>,
     pub archive: Option<SessionArchive>,
+    pub cost_micro_usd: Option<u64>,
+    pub num_turns: Option<u32>,
+    pub duration_ms: Option<u64>,
 }
 
 pub trait Harness {
@@ -57,6 +60,9 @@ impl Harness for EchoHarness {
             reply: format!("echo (turn {turn_num}): {}", input.prompt),
             claude_session_id: Some(sid),
             archive: Some(SessionArchive { files }),
+            cost_micro_usd: None,
+            num_turns: Some(1),
+            duration_ms: Some(1),
         })
     }
 }
@@ -80,9 +86,13 @@ impl ClaudeHarness {
         let home_dir = std::env::var("DJINN_HOME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("djinn-home"));
-        let permission_mode = std::env::var("DJINN_CLAUDE_PERMISSION_MODE")
-            .ok()
-            .filter(|s| !s.is_empty());
+        // Default to autonomous execution inside Alakir's systemd sandbox (`DynamicUser`,
+        // `ProtectSystem=strict`, `PrivateTmp`). Set `DJINN_CLAUDE_PERMISSION_MODE=default` to opt out.
+        let permission_mode = match std::env::var("DJINN_CLAUDE_PERMISSION_MODE") {
+            Ok(v) if v.is_empty() || v == "default" => None,
+            Ok(v) => Some(v),
+            Err(_) => Some("bypassPermissions".into()),
+        };
         Self {
             claude_bin,
             work_dir,
@@ -100,6 +110,36 @@ struct ClaudeJsonOutput {
     session_id: Option<String>,
     #[serde(default)]
     is_error: bool,
+    #[serde(default)]
+    total_cost_usd: Option<f64>,
+    #[serde(default)]
+    num_turns: Option<u32>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+fn usd_to_micro_usd(usd: f64) -> Option<u64> {
+    if usd.is_finite() && usd >= 0.0 {
+        Some((usd * 1_000_000.0).round() as u64)
+    } else {
+        None
+    }
+}
+
+fn configure_git_home(home_dir: &Path) -> io::Result<()> {
+    let mut cfg = String::from(
+        "[user]\n\tname = Djinn\n\temail = djinn@dziban.net\n[init]\n\tdefaultBranch = main\n",
+    );
+    let gh_token = std::env::var("GH_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()));
+    if let Some(tok) = gh_token {
+        cfg.push_str(&format!(
+            "[url \"https://x-access-token:{tok}@github.com/\"]\n\tinsteadOf = https://github.com/\n\tinsteadOf = git@github.com:\n"
+        ));
+    }
+    fs::write(home_dir.join(".gitconfig"), cfg)
 }
 
 impl Harness for ClaudeHarness {
@@ -113,6 +153,7 @@ impl Harness for ClaudeHarness {
         let projects_root = self.home_dir.join(".claude").join("projects");
         fs::create_dir_all(&projects_root)
             .map_err(|e| format!("create claude projects dir: {e}"))?;
+        configure_git_home(&self.home_dir).map_err(|e| format!("write gitconfig: {e}"))?;
 
         if let Some(archive) = prior_archive {
             restore_archive(&projects_root, archive)
@@ -187,6 +228,9 @@ impl Harness for ClaudeHarness {
             } else {
                 Some(archive)
             },
+            cost_micro_usd: parsed.total_cost_usd.and_then(usd_to_micro_usd),
+            num_turns: parsed.num_turns,
+            duration_ms: parsed.duration_ms,
         })
     }
 }
@@ -264,11 +308,14 @@ mod tests {
 
     #[test]
     fn parse_claude_json_single_and_multiline() {
-        let single = r#"{"type":"result","subtype":"success","is_error":false,"result":"done!","session_id":"sid-42"}"#;
+        let single = r#"{"type":"result","subtype":"success","is_error":false,"result":"done!","session_id":"sid-42","total_cost_usd":0.0125,"num_turns":3,"duration_ms":4200}"#;
         let p = parse_claude_output(single).unwrap();
         assert_eq!(p.result, "done!");
         assert_eq!(p.session_id.as_deref(), Some("sid-42"));
         assert!(!p.is_error);
+        assert_eq!(p.total_cost_usd.and_then(usd_to_micro_usd), Some(12_500));
+        assert_eq!(p.num_turns, Some(3));
+        assert_eq!(p.duration_ms, Some(4_200));
 
         let multi = "noise\n{\"result\":\"ok\",\"session_id\":\"s2\",\"is_error\":false}\n";
         let p2 = parse_claude_output(multi).unwrap();

@@ -66,6 +66,8 @@ pub struct SessionState {
     next_effect_id: u64,
     pending_effects: BTreeMap<u64, PendingEffect>,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub total_cost_micro_usd: u64,
 }
 
 impl SessionState {
@@ -100,6 +102,7 @@ impl SessionState {
             queued_count: self.queue.len(),
             last_preview,
             updated_at_ms: self.updated_at_ms,
+            total_cost_micro_usd: self.total_cost_micro_usd,
         }
     }
 
@@ -116,6 +119,7 @@ impl SessionState {
             queued: self.queue.clone(),
             turns: self.turns.clone(),
             updated_at_ms: self.updated_at_ms,
+            total_cost_micro_usd: self.total_cost_micro_usd,
         }
     }
 }
@@ -143,6 +147,7 @@ impl Actor for SessionActor {
                         user,
                         text,
                         reply_to_slack,
+                        only_if_active,
                     }) => {
                         handle_user_message(
                             &mut state,
@@ -152,6 +157,7 @@ impl Actor for SessionActor {
                             user,
                             text,
                             reply_to_slack,
+                            only_if_active,
                             ctx,
                             &mut cmds,
                         );
@@ -162,6 +168,9 @@ impl Actor for SessionActor {
                         claude_session_id,
                         session_cas,
                         error,
+                        cost_micro_usd,
+                        num_turns,
+                        duration_ms,
                     }) => {
                         handle_job_done(
                             &mut state,
@@ -170,6 +179,11 @@ impl Actor for SessionActor {
                             claude_session_id,
                             session_cas,
                             error,
+                            RunMetrics {
+                                cost_micro_usd,
+                                num_turns,
+                                duration_ms,
+                            },
                             ctx,
                             &mut cmds,
                         );
@@ -207,6 +221,7 @@ impl Actor for SessionActor {
                         run_id.to_string(),
                         String::new(),
                         Some("agent job timed out".to_string()),
+                        RunMetrics::default(),
                         ctx,
                         &mut cmds,
                     );
@@ -227,6 +242,13 @@ impl Actor for SessionActor {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RunMetrics {
+    cost_micro_usd: Option<u64>,
+    num_turns: Option<u32>,
+    duration_ms: Option<u64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_user_message(
     state: &mut SessionState,
@@ -236,9 +258,15 @@ fn handle_user_message(
     user: String,
     text: String,
     reply_to_slack: bool,
+    only_if_active: bool,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
+    if only_if_active && state.turns.is_empty() && state.active.is_none() {
+        ctx.debug("ignoring untagged channel thread reply for inactive session");
+        return;
+    }
+
     if !event_id.is_empty() {
         if state.seen_events.iter().any(|e| e == &event_id) {
             ctx.debug(format!("deduped event {event_id}"));
@@ -275,6 +303,9 @@ fn handle_user_message(
         text: text.clone(),
         at_ms: ctx.now_ms(),
         run_id: None,
+        cost_micro_usd: None,
+        num_turns: None,
+        duration_ms: None,
     });
     start_turn(state, text, ctx, cmds);
     emit_index_upsert(state, ctx, cmds);
@@ -349,6 +380,7 @@ fn handle_effect_result(
                         run_id,
                         String::new(),
                         Some(format!("failed to store turn input in CAS: {e}")),
+                        RunMetrics::default(),
                         ctx,
                         cmds,
                     );
@@ -359,6 +391,7 @@ fn handle_effect_result(
                         run_id,
                         String::new(),
                         Some(format!("unexpected CAS effect result: {other:?}")),
+                        RunMetrics::default(),
                         ctx,
                         cmds,
                     );
@@ -395,6 +428,7 @@ fn handle_effect_result(
                         run_id,
                         String::new(),
                         Some(format!("failed to spawn runner job (HTTP {status}): {msg}")),
+                        RunMetrics::default(),
                         ctx,
                         cmds,
                     );
@@ -414,6 +448,7 @@ fn handle_effect_result(
                         run_id,
                         String::new(),
                         Some(format!("failed to spawn runner job: {e}")),
+                        RunMetrics::default(),
                         ctx,
                         cmds,
                     );
@@ -502,6 +537,7 @@ fn handle_job_done(
     claude_session_id: Option<String>,
     session_cas: Option<String>,
     error: Option<String>,
+    metrics: RunMetrics,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -519,7 +555,7 @@ fn handle_job_done(
     {
         state.session_cas = Some(cas);
     }
-    finish_run(state, run_id, reply, error, ctx, cmds);
+    finish_run(state, run_id, reply, error, metrics, ctx, cmds);
 }
 
 fn finish_run(
@@ -527,11 +563,15 @@ fn finish_run(
     run_id: String,
     reply: String,
     error: Option<String>,
+    metrics: RunMetrics,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
     state.active = None;
     state.updated_at_ms = ctx.now_ms();
+    if let Some(cost) = metrics.cost_micro_usd {
+        state.total_cost_micro_usd = state.total_cost_micro_usd.saturating_add(cost);
+    }
     cmds.push(Cmd::cancel_alarm(watchdog_tag(&run_id)));
 
     let (role, text_out) = match error {
@@ -544,6 +584,9 @@ fn finish_run(
         text: text_out.clone(),
         at_ms: ctx.now_ms(),
         run_id: Some(run_id.clone()),
+        cost_micro_usd: metrics.cost_micro_usd,
+        num_turns: metrics.num_turns,
+        duration_ms: metrics.duration_ms,
     });
 
     if state.reply_to_slack
@@ -589,6 +632,9 @@ fn finish_run(
                 text: q.text,
                 at_ms: q.at_ms,
                 run_id: None,
+                cost_micro_usd: None,
+                num_turns: None,
+                duration_ms: None,
             });
         }
         let coalesced = prompt_parts.join("\n\n");
@@ -657,6 +703,7 @@ mod tests {
             user: "U1".into(),
             text: "hello".into(),
             reply_to_slack: true,
+            only_if_active: false,
         }));
         assert_eq!(h.state.status(), SessionStatus::Running);
         let (cas_eff_id, run_id) = cmds
@@ -680,6 +727,7 @@ mod tests {
             user: "U1".into(),
             text: "hello".into(),
             reply_to_slack: true,
+            only_if_active: false,
         }));
         assert!(dup.is_empty());
 
@@ -719,6 +767,7 @@ mod tests {
             user: "U1".into(),
             text: "also check tests".into(),
             reply_to_slack: true,
+            only_if_active: true,
         }));
         h.send(cast_msg(&SessionMsg::UserMessage {
             event_id: "Ev3".into(),
@@ -727,6 +776,7 @@ mod tests {
             user: "U2".into(),
             text: "and clippy".into(),
             reply_to_slack: true,
+            only_if_active: true,
         }));
         assert_eq!(h.state.queue.len(), 2);
 
@@ -737,7 +787,11 @@ mod tests {
             claude_session_id: Some("cs-1".into()),
             session_cas: Some("sha256:bbb".into()),
             error: None,
+            cost_micro_usd: Some(12_500),
+            num_turns: Some(3),
+            duration_ms: Some(4_200),
         }));
+        assert_eq!(h.state.total_cost_micro_usd, 12_500);
         assert!(cmds.iter().any(|c| matches!(
             c,
             Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
@@ -770,6 +824,7 @@ mod tests {
             user: "U1".into(),
             text: "hang".into(),
             reply_to_slack: true,
+            only_if_active: false,
         }));
         let alarm_tag = cmds
             .iter()
@@ -805,6 +860,7 @@ mod tests {
             user: "U1".into(),
             text: "hi".into(),
             reply_to_slack: false,
+            only_if_active: false,
         }));
         let cas_id = cmds
             .iter()
@@ -847,5 +903,47 @@ mod tests {
             })
             .expect("expected failover HttpFetch");
         assert_eq!(url2, "http://10.20.1.10:7400/v1/jobs/run/djinn-runner");
+    }
+
+    #[test]
+    fn untagged_channel_thread_reply_ignored_until_session_is_active() {
+        let mut h = test_harness();
+        // Inactive session ignores `only_if_active: true`.
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "C1:1700.2".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "unrelated human chat".into(),
+            reply_to_slack: true,
+            only_if_active: true,
+        }));
+        assert!(cmds.is_empty());
+        assert!(h.state.turns.is_empty());
+
+        // Once activated by an @mention, subsequent untagged thread replies trigger normally.
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "C1:1700.3".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "help me".into(),
+            reply_to_slack: true,
+            only_if_active: false,
+        }));
+        assert!(!cmds.is_empty());
+        assert_eq!(h.state.status(), SessionStatus::Running);
+
+        // Untagged follow-up in the same thread gets queued.
+        h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "C1:1700.4".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "U1".into(),
+            text: "follow up without tagging".into(),
+            reply_to_slack: true,
+            only_if_active: true,
+        }));
+        assert_eq!(h.state.queue.len(), 1);
     }
 }

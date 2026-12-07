@@ -89,6 +89,12 @@ pub fn render_login(error: Option<&str>) -> String {
     )
 }
 
+fn format_cost(micro_usd: u64) -> String {
+    let dollars = micro_usd / 1_000_000;
+    let frac = (micro_usd % 1_000_000) / 100; // 4 decimal places
+    format!("${dollars}.{frac:04}")
+}
+
 pub fn render_index(sessions: &[SessionSummary]) -> String {
     let mut rows = String::new();
     if sessions.is_empty() {
@@ -107,13 +113,18 @@ pub fn render_index(sessions: &[SessionSummary]) -> String {
             } else {
                 String::new()
             };
+            let cost = if s.total_cost_micro_usd > 0 {
+                format!(" · {}", format_cost(s.total_cost_micro_usd))
+            } else {
+                String::new()
+            };
             rows.push_str(&format!(
                 r#"<div class="card">
   <div class="row">
     <a href="{href}"><strong>{}</strong></a>
     <span class="badge {cls}">{label}</span>
   </div>
-  <div class="muted" style="margin-top:4px">{} turns{queued}</div>
+  <div class="muted" style="margin-top:4px">{} turns{queued}{cost}</div>
   <div style="margin-top:6px">{}</div>
 </div>"#,
                 escape_html(&s.id),
@@ -170,12 +181,25 @@ pub fn render_session(snap: &SessionSnapshot) -> String {
                 TurnRole::Assistant => "assistant",
                 TurnRole::Error => "error",
             };
+            let mut meta = vec![role_cls.to_string()];
+            if let Some(c) = t.cost_micro_usd
+                && c > 0
+            {
+                meta.push(format_cost(c));
+            }
+            if let Some(n) = t.num_turns {
+                meta.push(format!("{n} steps"));
+            }
+            if let Some(ms) = t.duration_ms {
+                meta.push(format!("{:.1}s", ms as f64 / 1000.0));
+            }
             body.push_str(&format!(
                 r#"<div class="turn {role_cls}">
-  <div class="row"><strong>{}</strong><span class="muted">{role_cls}</span></div>
+  <div class="row"><strong>{}</strong><span class="muted">{}</span></div>
   <pre>{}</pre>
 </div>"#,
                 escape_html(&t.author),
+                escape_html(&meta.join(" · ")),
                 escape_html(&t.text),
             ));
         }
@@ -219,6 +243,7 @@ pub fn render_session(snap: &SessionSnapshot) -> String {
   <div class="card muted" style="margin-bottom:16px">
     <div>claude session: <code>{}</code></div>
     <div>session cas: <code>{}</code></div>
+    <div>total cost: <code>{}</code></div>
   </div>
   {body}
   <form method="POST" action="{action}">
@@ -232,5 +257,6 @@ pub fn render_session(snap: &SessionSnapshot) -> String {
         escape_html(&snap.id),
         escape_html(claude_sid),
         escape_html(cas_ref),
+        escape_html(&format_cost(snap.total_cost_micro_usd)),
     )
 }

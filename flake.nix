@@ -106,6 +106,10 @@
           runnerRuntimeDeps =
             [
               pkgs.git
+              pkgs.gh
+              pkgs.ripgrep
+              pkgs.fd
+              pkgs.jq
               pkgs.cacert
               pkgs.coreutils
               pkgs.bash

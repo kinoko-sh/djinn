@@ -22,6 +22,9 @@ pub enum SessionMsg {
         /// When `true`, replies are posted back to Slack `chat.postMessage`.
         #[serde(default = "default_true")]
         reply_to_slack: bool,
+        /// When `true`, ignore if this session has no prior turns (used for untagged channel thread replies).
+        #[serde(default)]
+        only_if_active: bool,
     },
     JobDone {
         run_id: String,
@@ -32,6 +35,12 @@ pub enum SessionMsg {
         session_cas: Option<String>,
         #[serde(default)]
         error: Option<String>,
+        #[serde(default)]
+        cost_micro_usd: Option<u64>,
+        #[serde(default)]
+        num_turns: Option<u32>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
     },
 }
 
@@ -101,6 +110,12 @@ pub struct Turn {
     pub at_ms: u64,
     #[serde(default)]
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub cost_micro_usd: Option<u64>,
+    #[serde(default)]
+    pub num_turns: Option<u32>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +135,8 @@ pub struct SessionSummary {
     pub queued_count: usize,
     pub last_preview: String,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub total_cost_micro_usd: u64,
 }
 
 /// Full read-only snapshot returned by `SessionQuery::Snapshot` for the HTML/JSON UI.
@@ -136,4 +153,6 @@ pub struct SessionSnapshot {
     pub queued: Vec<QueuedMessage>,
     pub turns: Vec<Turn>,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub total_cost_micro_usd: u64,
 }
