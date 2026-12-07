@@ -70,6 +70,8 @@ pub struct SessionState {
     pub inline_soul_md: Option<String>,
     #[serde(default)]
     pub children: Vec<String>,
+    #[serde(default)]
+    active_message_ts: Vec<String>,
 }
 
 impl SessionState {
@@ -152,6 +154,7 @@ impl Actor for SessionActor {
                         event_id,
                         channel,
                         thread_ts,
+                        message_ts,
                         user,
                         text,
                         reply_to_slack,
@@ -171,6 +174,7 @@ impl Actor for SessionActor {
                             event_id,
                             channel,
                             thread_ts,
+                            message_ts,
                             user,
                             text,
                             reply_to_slack,
@@ -211,6 +215,7 @@ impl Actor for SessionActor {
                             format!("child-done:{child_id}:{}", ctx.now_ms()),
                             ch,
                             ts,
+                            None,
                             format!("sub-agent:{label}"),
                             body,
                             to_slack,
@@ -328,6 +333,7 @@ fn handle_user_message(
     event_id: String,
     channel: String,
     thread_ts: String,
+    message_ts: Option<String>,
     user: String,
     text: String,
     reply_to_slack: bool,
@@ -366,16 +372,25 @@ fn handle_user_message(
     state.reply_to_slack = reply_to_slack;
     state.updated_at_ms = ctx.now_ms();
 
+    let message_ts = message_ts.filter(|s| !s.is_empty());
+    if let Some(ts) = message_ts.as_deref() {
+        post_slack_reaction(state, "reactions.add", ts, "eyes", ctx, cmds);
+    }
+
     if state.active.is_some() {
         state.queue.push(QueuedMessage {
             user,
             text: clean_text,
             at_ms: ctx.now_ms(),
+            message_ts,
         });
         emit_index_upsert(state, ctx, cmds);
         return;
     }
 
+    if let Some(ts) = message_ts {
+        state.active_message_ts.push(ts);
+    }
     state.turns.push(Turn {
         role: TurnRole::User,
         author: user,
@@ -717,6 +732,44 @@ fn post_slack_message(
     }
 }
 
+fn post_slack_reaction(
+    state: &SessionState,
+    method: &str,
+    timestamp: &str,
+    emoji: &str,
+    ctx: &Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    if state.reply_to_slack
+        && !state.channel.is_empty()
+        && !timestamp.is_empty()
+        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
+        && !token.is_empty()
+    {
+        let body = serde_json::to_vec(&crate::slack::ReactionBody {
+            channel: &state.channel,
+            timestamp,
+            name: emoji,
+        })
+        .unwrap_or_default();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        );
+        headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        cmds.push(Cmd::HttpFetch {
+            id: 0,
+            method: "POST".into(),
+            url: format!("https://slack.com/api/{method}"),
+            headers,
+            body,
+            timeout_ms: Some(5_000),
+            detached: true,
+        });
+    }
+}
+
 fn finish_run(
     state: &mut SessionState,
     run_id: String,
@@ -750,6 +803,16 @@ fn finish_run(
 
     post_slack_message(state, &run_id, &text_out, ctx, cmds);
 
+    let done_emoji = if error.is_some() {
+        "x"
+    } else {
+        "white_check_mark"
+    };
+    for ts in std::mem::take(&mut state.active_message_ts) {
+        post_slack_reaction(state, "reactions.remove", &ts, "eyes", ctx, cmds);
+        post_slack_reaction(state, "reactions.add", &ts, done_emoji, ctx, cmds);
+    }
+
     // If this is a sub-agent session, notify the parent Session DO so it can synthesize results.
     if let Some(parent_id) = state.parent_session_id.clone() {
         let target = ObjectKey::new(worker_name(ctx), djinn_proto::SESSION_CLASS, parent_id);
@@ -768,6 +831,9 @@ fn finish_run(
         let queued = std::mem::take(&mut state.queue);
         let mut prompt_parts = Vec::with_capacity(queued.len());
         for q in queued {
+            if let Some(ts) = q.message_ts.filter(|s| !s.is_empty()) {
+                state.active_message_ts.push(ts);
+            }
             prompt_parts.push(q.text.clone());
             state.turns.push(Turn {
                 role: TurnRole::User,
@@ -863,6 +929,7 @@ mod tests {
             event_id: "Ev1".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.1".into()),
             user: "U1".into(),
             text: "/agent reviewer hello".into(),
             reply_to_slack: true,
@@ -874,6 +941,12 @@ mod tests {
         assert_eq!(h.state.status(), SessionStatus::Running);
         assert_eq!(h.state.agent_name.as_deref(), Some("reviewer"));
         assert!(cmds.iter().any(|c| matches!(c, Cmd::SetAlarm { .. })));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, body, detached: true, .. }
+                if url == "https://slack.com/api/reactions.add"
+                    && std::str::from_utf8(body).unwrap_or("").contains("\"eyes\"")
+        )));
 
         let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let (cas_eff_id, run_id) = cmds
@@ -893,6 +966,7 @@ mod tests {
             event_id: "Ev1".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.1".into()),
             user: "U1".into(),
             text: "hello".into(),
             reply_to_slack: true,
@@ -931,6 +1005,7 @@ mod tests {
             event_id: "Ev2".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.2".into()),
             user: "U1".into(),
             text: "also check tests".into(),
             reply_to_slack: true,
@@ -943,6 +1018,7 @@ mod tests {
             event_id: "Ev3".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.3".into()),
             user: "U2".into(),
             text: "and clippy".into(),
             reply_to_slack: true,
@@ -953,7 +1029,7 @@ mod tests {
         }));
         assert_eq!(h.state.queue.len(), 2);
 
-        // 4. JobDone arrives -> replies to Slack + coalesces queued messages into turn 2.
+        // 4. JobDone arrives -> replies to Slack + swaps :eyes: -> :white_check_mark: + coalesces queued messages into turn 2.
         let cmds = h.send(cast_msg(&SessionMsg::JobDone {
             run_id: run_id.clone(),
             reply: "hi there".into(),
@@ -969,6 +1045,19 @@ mod tests {
             c,
             Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
         )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, body, detached: true, .. }
+                if url == "https://slack.com/api/reactions.remove"
+                    && std::str::from_utf8(body).unwrap_or("").contains("\"eyes\"")
+        )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, body, detached: true, .. }
+                if url == "https://slack.com/api/reactions.add"
+                    && std::str::from_utf8(body).unwrap_or("").contains("\"white_check_mark\"")
+        )));
+        assert_eq!(h.state.active_message_ts, vec!["1700.2", "1700.3"]);
         assert_eq!(h.state.claude_session_id.as_deref(), Some("cs-1"));
         assert_eq!(h.state.session_cas.as_deref(), Some("sha256:bbb"));
         assert!(h.state.queue.is_empty());
@@ -995,6 +1084,7 @@ mod tests {
             event_id: "Ev1".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.1".into()),
             user: "U1".into(),
             text: "hang".into(),
             reply_to_slack: true,
@@ -1021,6 +1111,12 @@ mod tests {
             c,
             Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
         )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, body, detached: true, .. }
+                if url == "https://slack.com/api/reactions.add"
+                    && std::str::from_utf8(body).unwrap_or("").contains("\"x\"")
+        )));
     }
 
     #[test]
@@ -1030,6 +1126,7 @@ mod tests {
             event_id: "Ev1".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: None,
             user: "U1".into(),
             text: "hi".into(),
             reply_to_slack: false,
@@ -1080,6 +1177,7 @@ mod tests {
             event_id: "C1:1700.2".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.2".into()),
             user: "U1".into(),
             text: "unrelated human chat".into(),
             reply_to_slack: true,
@@ -1096,6 +1194,7 @@ mod tests {
             event_id: "C1:1700.3".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.3".into()),
             user: "U1".into(),
             text: "help me".into(),
             reply_to_slack: true,
@@ -1112,6 +1211,7 @@ mod tests {
             event_id: "C1:1700.4".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: Some("1700.4".into()),
             user: "U1".into(),
             text: "follow up without tagging".into(),
             reply_to_slack: true,
@@ -1131,6 +1231,7 @@ mod tests {
             event_id: "EvChild".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
+            message_ts: None,
             user: "parent".into(),
             text: "audit sql".into(),
             reply_to_slack: true,

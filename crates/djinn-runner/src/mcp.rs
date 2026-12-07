@@ -358,6 +358,7 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
                 agent_name: agent,
                 parent_session_id: (!ctx.session_id.is_empty()).then(|| ctx.session_id.clone()),
                 inline_soul_md: soul_md,
+                message_ts: None,
             };
             let payload = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
             ctx.sock

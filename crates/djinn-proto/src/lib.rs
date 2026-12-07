@@ -37,6 +37,9 @@ pub enum SessionMsg {
         /// Optional one-off inline system prompt / SOUL override (for ad-hoc sub-agents).
         #[serde(default)]
         inline_soul_md: Option<String>,
+        /// Exact Slack message timestamp (`ev.ts`) used for ack/done emoji reactions.
+        #[serde(default)]
+        message_ts: Option<String>,
     },
     /// Live mid-turn progress update emitted by the runner's `progress` MCP tool.
     Progress { run_id: String, text: String },
@@ -272,6 +275,8 @@ pub struct QueuedMessage {
     pub user: String,
     pub text: String,
     pub at_ms: u64,
+    #[serde(default)]
+    pub message_ts: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

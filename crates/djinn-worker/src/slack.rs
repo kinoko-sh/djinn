@@ -240,6 +240,13 @@ pub struct PostMessageBody<'a> {
     pub text: &'a str,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ReactionBody<'a> {
+    pub channel: &'a str,
+    pub timestamp: &'a str,
+    pub name: &'a str,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

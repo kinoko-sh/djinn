@@ -655,6 +655,7 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
         let text = strip_leading_mention(&raw_text);
         if should_route && !text.is_empty() {
             let dedupe_id = format!("{channel}:{ts}");
+            let msg_ts = ts.clone();
             let thread_ts = ev.thread_ts.unwrap_or(ts);
             let session_id = format!("{channel}:{thread_ts}");
             let msg = SessionMsg::UserMessage {
@@ -668,6 +669,7 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
                 agent_name: None,
                 parent_session_id: None,
                 inline_soul_md: None,
+                message_ts: Some(msg_ts),
             };
             let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
             let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -728,6 +730,7 @@ fn handle_api_message(
         agent_name: body.agent_name,
         parent_session_id: None,
         inline_soul_md: None,
+        message_ts: None,
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();
