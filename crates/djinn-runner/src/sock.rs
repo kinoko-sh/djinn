@@ -23,6 +23,11 @@ struct CasPutResponse {
     digest: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DoCallResponse {
+    payload_b64: String,
+}
+
 impl AlakirSock {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -82,6 +87,99 @@ impl AlakirSock {
             )));
         }
         Ok(())
+    }
+
+    pub fn call_do(
+        &self,
+        worker: &str,
+        class: &str,
+        id: &str,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> io::Result<Vec<u8>> {
+        let path = format!(
+            "/v1/do/{}/{}/{}/call",
+            percent_encode(worker),
+            percent_encode(class),
+            percent_encode(id),
+        );
+        let body = serde_json::to_vec(&serde_json::json!({
+            "payload_b64": base64::engine::general_purpose::STANDARD.encode(payload),
+            "timeout_ms": timeout_ms,
+        }))
+        .map_err(|e| io::Error::other(format!("encode call body: {e}")))?;
+
+        let resp = self.request("POST", &path, Some("application/json"), &body)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(io::Error::other(format!(
+                "ALAKIR_SOCK POST {path} failed ({}): {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            )));
+        }
+        let parsed: DoCallResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| io::Error::other(format!("decode DoCallResponse: {e}")))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(&parsed.payload_b64)
+            .map_err(|e| io::Error::other(format!("decode payload_b64: {e}")))
+    }
+
+    pub fn lease_acquire(
+        &self,
+        name: &str,
+        holder: &str,
+        ttl_ms: u64,
+    ) -> io::Result<serde_json::Value> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "holder": holder,
+            "ttl_ms": ttl_ms,
+        }))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let resp = self.request(
+            "POST",
+            "/v1/leases/acquire",
+            Some("application/json"),
+            &body,
+        )?;
+        let val = serde_json::from_slice(&resp.body)
+            .unwrap_or_else(|_| serde_json::json!({ "status": resp.status, "raw": String::from_utf8_lossy(&resp.body) }));
+        if !(200..300).contains(&resp.status) {
+            return Err(io::Error::other(format!(
+                "lease acquire failed ({}): {val}",
+                resp.status
+            )));
+        }
+        Ok(val)
+    }
+
+    pub fn lease_release(
+        &self,
+        name: &str,
+        holder: &str,
+        fence_token: u64,
+    ) -> io::Result<serde_json::Value> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "holder": holder,
+            "fence_token": fence_token,
+        }))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let resp = self.request(
+            "POST",
+            "/v1/leases/release",
+            Some("application/json"),
+            &body,
+        )?;
+        let val = serde_json::from_slice(&resp.body)
+            .unwrap_or_else(|_| serde_json::json!({ "status": resp.status, "raw": String::from_utf8_lossy(&resp.body) }));
+        if !(200..300).contains(&resp.status) {
+            return Err(io::Error::other(format!(
+                "lease release failed ({}): {val}",
+                resp.status
+            )));
+        }
+        Ok(val)
     }
 
     pub fn request(

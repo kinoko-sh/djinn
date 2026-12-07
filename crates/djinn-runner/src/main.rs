@@ -3,6 +3,7 @@
 //! updated session back to CAS, and casts `SessionMsg::JobDone` back to `Session/<id>`.
 
 mod harness;
+mod mcp;
 mod sock;
 
 use std::process::ExitCode;
@@ -13,6 +14,10 @@ use crate::harness::select_harness;
 use crate::sock::AlakirSock;
 
 fn main() -> ExitCode {
+    if std::env::args().any(|a| a == "--mcp") {
+        return mcp::run_mcp_stdio();
+    }
+
     let sock = match AlakirSock::from_env() {
         Ok(s) => s,
         Err(e) => {

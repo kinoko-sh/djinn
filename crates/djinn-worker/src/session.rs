@@ -76,6 +76,12 @@ pub struct SessionState {
     pub total_cost_micro_usd: u64,
     #[serde(default)]
     pub agent_name: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub inline_soul_md: Option<String>,
+    #[serde(default)]
+    pub children: Vec<String>,
 }
 
 impl SessionState {
@@ -112,6 +118,8 @@ impl SessionState {
             updated_at_ms: self.updated_at_ms,
             total_cost_micro_usd: self.total_cost_micro_usd,
             agent_name: self.agent_name.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            children: self.children.clone(),
         }
     }
 
@@ -130,6 +138,8 @@ impl SessionState {
             updated_at_ms: self.updated_at_ms,
             total_cost_micro_usd: self.total_cost_micro_usd,
             agent_name: self.agent_name.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            children: self.children.clone(),
         }
     }
 }
@@ -159,7 +169,15 @@ impl Actor for SessionActor {
                         reply_to_slack,
                         only_if_active,
                         agent_name,
+                        parent_session_id,
+                        inline_soul_md,
                     }) => {
+                        if let Some(p) = parent_session_id.filter(|s| !s.is_empty()) {
+                            state.parent_session_id = Some(p);
+                        }
+                        if let Some(soul) = inline_soul_md.filter(|s| !s.trim().is_empty()) {
+                            state.inline_soul_md = Some(soul);
+                        }
                         handle_user_message(
                             &mut state,
                             event_id,
@@ -170,6 +188,46 @@ impl Actor for SessionActor {
                             reply_to_slack,
                             only_if_active,
                             agent_name,
+                            ctx,
+                            &mut cmds,
+                        );
+                    }
+                    Ok(SessionMsg::Progress { run_id, text }) => {
+                        handle_progress(&mut state, run_id, text, ctx, &mut cmds);
+                    }
+                    Ok(SessionMsg::RegisterChild { child_id }) => {
+                        if !child_id.is_empty() && !state.children.contains(&child_id) {
+                            state.children.push(child_id);
+                            state.updated_at_ms = ctx.now_ms();
+                            emit_index_upsert(&state, ctx, &mut cmds);
+                        }
+                    }
+                    Ok(SessionMsg::ChildDone {
+                        child_id,
+                        agent_name,
+                        reply,
+                        error,
+                    }) => {
+                        let label = agent_name.unwrap_or_else(|| "sub-agent".into());
+                        let body = match error {
+                            Some(e) => {
+                                format!("[Sub-agent {child_id} ({label}) failed]\nError: {e}")
+                            }
+                            None => format!("[Sub-agent {child_id} ({label}) finished]\n{reply}"),
+                        };
+                        let ch = state.channel.clone();
+                        let ts = state.thread_ts.clone();
+                        let to_slack = state.reply_to_slack;
+                        handle_user_message(
+                            &mut state,
+                            format!("child-done:{child_id}:{}", ctx.now_ms()),
+                            ch,
+                            ts,
+                            format!("sub-agent:{label}"),
+                            body,
+                            to_slack,
+                            false,
+                            None,
                             ctx,
                             &mut cmds,
                         );
@@ -396,12 +454,22 @@ fn store_turn_input(
         .map(|a| a.model.trim())
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let system_prompt = turn_ctx
+    let agent_soul = turn_ctx
         .agent
         .as_ref()
         .map(|a| a.soul_md.trim())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+        .filter(|s| !s.is_empty());
+    let inline_soul = state
+        .inline_soul_md
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let system_prompt = match (agent_soul, inline_soul) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
 
     let input = TurnInput {
         run_id: run_id.clone(),
@@ -653,6 +721,74 @@ fn handle_job_done(
     finish_run(state, run_id, reply, error, metrics, ctx, cmds);
 }
 
+fn handle_progress(
+    state: &mut SessionState,
+    run_id: String,
+    text: String,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+        return;
+    }
+    state.updated_at_ms = ctx.now_ms();
+    state.turns.push(Turn {
+        role: TurnRole::Progress,
+        author: "djinn".to_string(),
+        text: trimmed.to_string(),
+        at_ms: ctx.now_ms(),
+        run_id: Some(run_id.clone()),
+        cost_micro_usd: None,
+        num_turns: None,
+        duration_ms: None,
+    });
+    post_slack_message(state, &run_id, trimmed, ctx, cmds);
+    emit_index_upsert(state, ctx, cmds);
+}
+
+fn post_slack_message(
+    state: &mut SessionState,
+    run_id: &str,
+    text: &str,
+    ctx: &Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    if state.reply_to_slack
+        && !state.channel.is_empty()
+        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
+        && !token.is_empty()
+    {
+        let body = serde_json::to_vec(&crate::slack::PostMessageBody {
+            channel: &state.channel,
+            thread_ts: &state.thread_ts,
+            text,
+        })
+        .unwrap_or_default();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "content-type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        );
+        headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        let eff_id = state.alloc_effect(PendingEffect::PostSlackReply {
+            run_id: run_id.to_string(),
+        });
+        cmds.push(Cmd::HttpFetch {
+            id: eff_id,
+            method: "POST".into(),
+            url: "https://slack.com/api/chat.postMessage".into(),
+            headers,
+            body,
+            timeout_ms: Some(10_000),
+            detached: false,
+        });
+    }
+}
+
 fn finish_run(
     state: &mut SessionState,
     run_id: String,
@@ -669,9 +805,9 @@ fn finish_run(
     }
     cmds.push(Cmd::cancel_alarm(watchdog_tag(&run_id)));
 
-    let (role, text_out) = match error {
+    let (role, text_out) = match &error {
         Some(err) => (TurnRole::Error, format!("Error: {err}")),
-        None => (TurnRole::Assistant, reply),
+        None => (TurnRole::Assistant, reply.clone()),
     };
     state.turns.push(Turn {
         role,
@@ -684,35 +820,19 @@ fn finish_run(
         duration_ms: metrics.duration_ms,
     });
 
-    if state.reply_to_slack
-        && !state.channel.is_empty()
-        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
-        && !token.is_empty()
-    {
-        let body = serde_json::to_vec(&crate::slack::PostMessageBody {
-            channel: &state.channel,
-            thread_ts: &state.thread_ts,
-            text: &text_out,
+    post_slack_message(state, &run_id, &text_out, ctx, cmds);
+
+    // If this is a sub-agent session, notify the parent Session DO so it can synthesize results.
+    if let Some(parent_id) = state.parent_session_id.clone() {
+        let target = ObjectKey::new(worker_name(ctx), djinn_proto::SESSION_CLASS, parent_id);
+        let payload = serde_json::to_vec(&SessionMsg::ChildDone {
+            child_id: state.id.clone(),
+            agent_name: state.agent_name.clone(),
+            reply,
+            error,
         })
         .unwrap_or_default();
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "content-type".to_string(),
-            "application/json; charset=utf-8".to_string(),
-        );
-        headers.insert("authorization".to_string(), format!("Bearer {token}"));
-        let eff_id = state.alloc_effect(PendingEffect::PostSlackReply {
-            run_id: run_id.clone(),
-        });
-        cmds.push(Cmd::HttpFetch {
-            id: eff_id,
-            method: "POST".into(),
-            url: "https://slack.com/api/chat.postMessage".into(),
-            headers,
-            body,
-            timeout_ms: Some(10_000),
-            detached: false,
-        });
+        cmds.push(Cmd::cast_do(target, payload));
     }
 
     // Drain any queued messages into a single coalesced follow-up turn.
@@ -820,6 +940,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: false,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         assert_eq!(h.state.status(), SessionStatus::Running);
         assert_eq!(h.state.agent_name.as_deref(), Some("reviewer"));
@@ -848,6 +970,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: false,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         assert!(dup.is_empty());
 
@@ -889,6 +1013,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: true,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         h.send(cast_msg(&SessionMsg::UserMessage {
             event_id: "Ev3".into(),
@@ -899,6 +1025,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: true,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         assert_eq!(h.state.queue.len(), 2);
 
@@ -949,6 +1077,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: false,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         let alarm_tag = cmds
             .iter()
@@ -986,6 +1116,8 @@ mod tests {
             reply_to_slack: false,
             only_if_active: false,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let cas_id = cmds
@@ -1044,6 +1176,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: true,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         assert!(cmds.is_empty());
         assert!(h.state.turns.is_empty());
@@ -1058,6 +1192,8 @@ mod tests {
             reply_to_slack: true,
             only_if_active: false,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         assert!(!cmds.is_empty());
         assert_eq!(h.state.status(), SessionStatus::Running);
@@ -1072,7 +1208,76 @@ mod tests {
             reply_to_slack: true,
             only_if_active: true,
             agent_name: None,
+            parent_session_id: None,
+            inline_soul_md: None,
         }));
         assert_eq!(h.state.queue.len(), 1);
+    }
+
+    #[test]
+    fn progress_posts_to_slack_and_child_notifies_parent() {
+        let mut h = test_harness();
+        h.self_key = Some(ObjectKey::new("djinn", "Session", "sub:C1:1700.1:1"));
+        let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
+            event_id: "EvChild".into(),
+            channel: "C1".into(),
+            thread_ts: "1700.1".into(),
+            user: "parent".into(),
+            text: "audit sql".into(),
+            reply_to_slack: true,
+            only_if_active: false,
+            agent_name: Some("auditor".into()),
+            parent_session_id: Some("C1:1700.1".into()),
+            inline_soul_md: Some("Focus only on SQL injection".into()),
+        }));
+        let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
+        let run_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CasPut { data, .. } => {
+                    let ti: TurnInput = serde_json::from_slice(data).unwrap();
+                    assert_eq!(
+                        ti.system_prompt.as_deref(),
+                        Some("Focus only on SQL injection")
+                    );
+                    Some(ti.run_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        // Mid-turn progress posts directly to Slack.
+        let p_cmds = h.send(cast_msg(&SessionMsg::Progress {
+            run_id: run_id.clone(),
+            text: "scanning queries...".into(),
+        }));
+        assert!(p_cmds.iter().any(|c| matches!(
+            c,
+            Cmd::HttpFetch { url, .. } if url == "https://slack.com/api/chat.postMessage"
+        )));
+        assert_eq!(h.state.turns.last().unwrap().role, TurnRole::Progress);
+
+        // Finishing child casts ChildDone back to parent Session DO.
+        let done_cmds = h.send(cast_msg(&SessionMsg::JobDone {
+            run_id,
+            reply: "all clean".into(),
+            claude_session_id: None,
+            session_cas: None,
+            error: None,
+            cost_micro_usd: None,
+            num_turns: None,
+            duration_ms: None,
+        }));
+        let child_cast = done_cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CastDo { target, payload } if target.class == "Session" => {
+                    assert_eq!(target.id, "C1:1700.1");
+                    Some(serde_json::from_slice::<SessionMsg>(payload).unwrap())
+                }
+                _ => None,
+            })
+            .expect("expected ChildDone cast to parent");
+        assert!(matches!(child_cast, SessionMsg::ChildDone { reply, .. } if reply == "all clean"));
     }
 }

@@ -666,6 +666,8 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
                 reply_to_slack: true,
                 only_if_active,
                 agent_name: None,
+                parent_session_id: None,
+                inline_soul_md: None,
             };
             let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
             let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -724,6 +726,8 @@ fn handle_api_message(
         reply_to_slack: false,
         only_if_active: false,
         agent_name: body.agent_name,
+        parent_session_id: None,
+        inline_soul_md: None,
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();

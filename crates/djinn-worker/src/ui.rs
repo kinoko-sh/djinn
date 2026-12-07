@@ -29,6 +29,7 @@ h2 { margin: 20px 0 10px; font-size: 15px; color: var(--muted); text-transform: 
 .turn { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
 .turn.user { border-left: 3px solid var(--accent); }
 .turn.assistant { border-left: 3px solid var(--ok); }
+.turn.progress { border-left: 3px solid var(--run); opacity: .88; }
 .turn.error { border-left: 3px solid var(--err); }
 .turn pre, pre.md { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font: inherit; }
 form.inline { display: flex; gap: 8px; margin-top: 16px; }
@@ -221,6 +222,7 @@ pub fn render_session(snap: &SessionSnapshot) -> String {
             let role_cls = match t.role {
                 TurnRole::User => "user",
                 TurnRole::Assistant => "assistant",
+                TurnRole::Progress => "progress",
                 TurnRole::Error => "error",
             };
             let mut meta = vec![role_cls.to_string()];
@@ -264,6 +266,34 @@ pub fn render_session(snap: &SessionSnapshot) -> String {
     let cas_ref = snap.session_cas.as_deref().unwrap_or("—");
     let action = format!("/api/sessions/{}/messages", percent_encode_path(&snap.id));
 
+    let parent_line = snap
+        .parent_session_id
+        .as_deref()
+        .map(|p| {
+            format!(
+                r#"<div>parent session: <a href="/sessions/{}"><code>{}</code></a></div>"#,
+                percent_encode_path(p),
+                escape_html(p),
+            )
+        })
+        .unwrap_or_default();
+    let children_line = if snap.children.is_empty() {
+        String::new()
+    } else {
+        let links: Vec<String> = snap
+            .children
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"<a href="/sessions/{}"><code>{}</code></a>"#,
+                    percent_encode_path(c),
+                    escape_html(c),
+                )
+            })
+            .collect();
+        format!("<div>sub-agents: {}</div>", links.join(" · "))
+    };
+
     let content = format!(
         r#"<div class="row" style="margin-bottom:12px">
     <div><a href="/" class="muted">← Sessions</a> · <strong>{}</strong></div>
@@ -271,6 +301,7 @@ pub fn render_session(snap: &SessionSnapshot) -> String {
   </div>
   <div class="card muted" style="margin-bottom:16px">
     <div>agent: <code>{}</code> · total cost: <code>{}</code></div>
+    {parent_line}{children_line}
     <div>claude session: <code>{}</code></div>
     <div>session cas: <code>{}</code></div>
   </div>

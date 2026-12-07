@@ -204,6 +204,36 @@ fn hydrate_skills_and_memories(
     Ok(())
 }
 
+fn write_mcp_config(home_dir: &Path, input: &TurnInput) -> io::Result<Option<PathBuf>> {
+    let Ok(sock) = std::env::var("ALAKIR_SOCK") else {
+        return Ok(None);
+    };
+    if sock.is_empty() {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe()?;
+    let public_url = std::env::var("DJINN_PUBLIC_URL")
+        .unwrap_or_else(|_| "https://djinn.dziban.net".to_string());
+    let cfg = serde_json::json!({
+        "mcpServers": {
+            "djinn": {
+                "command": exe.to_string_lossy(),
+                "args": ["--mcp"],
+                "env": {
+                    "ALAKIR_SOCK": sock,
+                    "DJINN_WORKER": input.worker_name,
+                    "DJINN_SESSION_ID": input.session_id,
+                    "DJINN_RUN_ID": input.run_id,
+                    "DJINN_PUBLIC_URL": public_url,
+                }
+            }
+        }
+    });
+    let path = home_dir.join("mcp-config.json");
+    fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap_or_default())?;
+    Ok(Some(path))
+}
+
 impl Harness for ClaudeHarness {
     fn run(
         &self,
@@ -249,6 +279,11 @@ impl Harness for ClaudeHarness {
             && !sys.is_empty()
         {
             cmd.arg("--append-system-prompt").arg(sys);
+        }
+        if let Some(mcp_cfg) = write_mcp_config(&self.home_dir, input)
+            .map_err(|e| format!("write mcp-config.json: {e}"))?
+        {
+            cmd.arg("--mcp-config").arg(mcp_cfg);
         }
         // If CLAUDE_CODE_OAUTH_TOKEN is set, make sure an empty/stray ANTHROPIC_API_KEY
         // does not override subscription auth.

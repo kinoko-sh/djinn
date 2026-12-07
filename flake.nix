@@ -222,9 +222,18 @@
                   {
                     worker = "djinn";
                     class = "Session";
-                    ops = [ "cast" ];
+                    ops = [
+                      "call"
+                      "cast"
+                    ];
+                  }
+                  {
+                    worker = "djinn";
+                    class = "Catalog";
+                    ops = [ "call" ];
                   }
                 ];
+                leases = [ "djinn/*" ];
               };
             };
           };

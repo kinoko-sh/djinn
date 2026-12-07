@@ -31,6 +31,25 @@ pub enum SessionMsg {
         /// Optional dynamic agent profile to assign to this session (e.g. `"lead"`, `"reviewer"`).
         #[serde(default)]
         agent_name: Option<String>,
+        /// Optional parent session ID (for sub-agents spawned via MCP; wakes parent on completion).
+        #[serde(default)]
+        parent_session_id: Option<String>,
+        /// Optional one-off inline system prompt / SOUL override (for ad-hoc sub-agents).
+        #[serde(default)]
+        inline_soul_md: Option<String>,
+    },
+    /// Live mid-turn progress update emitted by the runner's `progress` MCP tool.
+    Progress { run_id: String, text: String },
+    /// Records a spawned child session ID on the parent session for UI visibility.
+    RegisterChild { child_id: String },
+    /// Delivered by a child `Session` DO to its parent `Session` DO upon completion.
+    ChildDone {
+        child_id: String,
+        #[serde(default)]
+        agent_name: Option<String>,
+        reply: String,
+        #[serde(default)]
+        error: Option<String>,
     },
     JobDone {
         run_id: String,
@@ -228,6 +247,7 @@ pub enum SessionStatus {
 pub enum TurnRole {
     User,
     Assistant,
+    Progress,
     Error,
 }
 
@@ -268,6 +288,10 @@ pub struct SessionSummary {
     pub total_cost_micro_usd: u64,
     #[serde(default)]
     pub agent_name: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub children: Vec<String>,
 }
 
 /// Full read-only snapshot returned by `SessionQuery::Snapshot` for the HTML/JSON UI.
@@ -288,4 +312,8 @@ pub struct SessionSnapshot {
     pub total_cost_micro_usd: u64,
     #[serde(default)]
     pub agent_name: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub children: Vec<String>,
 }
