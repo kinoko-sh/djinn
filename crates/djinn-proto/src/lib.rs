@@ -8,6 +8,9 @@ pub const WORKER_NAME_DEFAULT: &str = "djinn";
 pub const SESSION_CLASS: &str = "Session";
 pub const INDEX_CLASS: &str = "Index";
 pub const INDEX_ID: &str = "main";
+pub const CATALOG_CLASS: &str = "Catalog";
+pub const CATALOG_ID: &str = "main";
+pub const DB_NAME_DEFAULT: &str = "djinn";
 pub const RUNNER_JOB_NAME: &str = "djinn-runner";
 
 /// Inbound message delivered via `CastDo` to `Session/<id>`.
@@ -25,6 +28,9 @@ pub enum SessionMsg {
         /// When `true`, ignore if this session has no prior turns (used for untagged channel thread replies).
         #[serde(default)]
         only_if_active: bool,
+        /// Optional dynamic agent profile to assign to this session (e.g. `"lead"`, `"reviewer"`).
+        #[serde(default)]
+        agent_name: Option<String>,
     },
     JobDone {
         run_id: String,
@@ -66,6 +72,121 @@ pub enum IndexQuery {
     List,
 }
 
+/// Dynamic agent persona stored in Mini-Neon (`agents` table).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub soul_md: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub model: String,
+    /// Empty means inherit all global skills; non-empty restricts to named skills.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Reusable skill stored in Mini-Neon (`skills` table), hydrated to `.claude/skills/<name>/SKILL.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub content_md: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Shared memory entry stored in Mini-Neon (`memories` table), hydrated into `CLAUDE.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub scope: String,
+    pub key: String,
+    #[serde(default)]
+    pub content_md: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Agent-published HTML/report page stored in CAS and indexed in Mini-Neon (`pages` table).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageEntry {
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    pub cas_digest: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Hydrated per-turn dynamic context fetched from `Catalog/main` and snapshotted into CAS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnContext {
+    #[serde(default)]
+    pub agent: Option<AgentDef>,
+    #[serde(default)]
+    pub skills: Vec<SkillDef>,
+    #[serde(default)]
+    pub memories: Vec<MemoryEntry>,
+}
+
+/// Typed RPC requests sent via `CallDo` to `Catalog/main` (backed by Mini-Neon Postgres).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CatalogQuery {
+    ListAgents,
+    UpsertAgent(AgentDef),
+    DeleteAgent {
+        name: String,
+    },
+    ListSkills,
+    UpsertSkill(SkillDef),
+    DeleteSkill {
+        name: String,
+    },
+    ListMemories {
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    UpsertMemory(MemoryEntry),
+    DeleteMemory {
+        scope: String,
+        key: String,
+    },
+    ListPages,
+    GetPage {
+        slug: String,
+    },
+    UpsertPage(PageEntry),
+    DeletePage {
+        slug: String,
+    },
+    HydrateTurn {
+        #[serde(default)]
+        agent_name: Option<String>,
+    },
+}
+
+/// Typed RPC replies returned by `Catalog/main`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CatalogReply {
+    Ok,
+    Agents(Vec<AgentDef>),
+    Skills(Vec<SkillDef>),
+    Memories(Vec<MemoryEntry>),
+    Pages(Vec<PageEntry>),
+    Page(Option<PageEntry>),
+    TurnContext(TurnContext),
+    Err(String),
+}
+
 /// Payload stored in CAS by `Session` DO and read by `djinn-runner` via `INPUT_CAS`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnInput {
@@ -78,6 +199,14 @@ pub struct TurnInput {
     pub claude_session_id: Option<String>,
     #[serde(default)]
     pub session_cas: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<SkillDef>,
+    #[serde(default)]
+    pub memories: Vec<MemoryEntry>,
 }
 
 /// Immutable CBOR archive of harness session files stored in S3 CAS.
@@ -137,6 +266,8 @@ pub struct SessionSummary {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub total_cost_micro_usd: u64,
+    #[serde(default)]
+    pub agent_name: Option<String>,
 }
 
 /// Full read-only snapshot returned by `SessionQuery::Snapshot` for the HTML/JSON UI.
@@ -155,4 +286,6 @@ pub struct SessionSnapshot {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub total_cost_micro_usd: u64,
+    #[serde(default)]
+    pub agent_name: Option<String>,
 }

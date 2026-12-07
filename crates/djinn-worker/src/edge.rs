@@ -1,12 +1,14 @@
 //! `EdgeWorker` — stateless HTTP router for Slack webhooks, direct API triggers, and HTML UI.
-//! Zero Raft writes on reads; casts Slack/API messages straight to `Session/<id>`.
+//! Zero Raft writes on reads; casts Slack/API messages straight to `Session/<id>`, and routes
+//! dynamic agent/skill/memory/page CRUD through `Catalog/main` (backed by Mini-Neon Postgres).
 
 use std::collections::BTreeMap;
 
 use alakir_sdk::{Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey};
 use djinn_proto::{
-    INDEX_CLASS, INDEX_ID, IndexQuery, SESSION_CLASS, SessionMsg, SessionQuery, SessionSnapshot,
-    SessionSummary, WORKER_NAME_DEFAULT,
+    AgentDef, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID,
+    IndexQuery, MemoryEntry, PageEntry, SESSION_CLASS, SessionMsg, SessionQuery, SessionSnapshot,
+    SessionSummary, SkillDef, WORKER_NAME_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +16,10 @@ use crate::slack::{
     SlackEnvelope, ct_eq, header_ci, hex_encode, hmac_sha256, strip_leading_mention,
     verify_slack_request,
 };
-use crate::ui::{percent_encode_path, render_index, render_login, render_session};
+use crate::ui::{
+    percent_encode_path, render_agents, render_index, render_login, render_memories, render_pages,
+    render_session, render_skills,
+};
 
 const AUTH_COOKIE_NAME: &str = "djinn_auth";
 const AUTH_COOKIE_CONTEXT: &[u8] = b"djinn-ui-cookie-v1";
@@ -31,6 +36,28 @@ enum PendingUi {
         req_id: u64,
         want_json: bool,
     },
+    CatalogList {
+        req_id: u64,
+        want_json: bool,
+    },
+    CatalogWrite {
+        req_id: u64,
+        redirect_to: Option<String>,
+    },
+    PageLookup {
+        req_id: u64,
+    },
+    PageHtml {
+        req_id: u64,
+    },
+    PageStoreCas {
+        req_id: u64,
+        worker: String,
+        slug: String,
+        title: String,
+        session_id: String,
+        redirect_to: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,6 +72,24 @@ struct ApiMessageBody {
     text: String,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    agent_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ApiPageBody {
+    slug: String,
+    #[serde(default)]
+    title: String,
+    html: String,
+    #[serde(default)]
+    session_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DeleteMemoryBody {
+    scope: String,
+    key: String,
 }
 
 pub struct EdgeWorker;
@@ -55,7 +100,7 @@ impl Actor for EdgeWorker {
     fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
         match msg {
             Msg::Http(req) => handle_http(&mut state, req, ctx),
-            Msg::EffectResult { id: 1, result } => handle_ui_result(state, result),
+            Msg::EffectResult { id: 1 | 2, result } => handle_ui_result(state, result),
             _ => (state, Vec::new()),
         }
     }
@@ -94,6 +139,17 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
     }
 }
 
+fn call_catalog(worker: &str, query: &CatalogQuery) -> Cmd {
+    let target = ObjectKey::new(worker, CATALOG_CLASS, CATALOG_ID);
+    let payload = serde_json::to_vec(query).unwrap_or_default();
+    Cmd::call_do(1, target, payload, Some(5_000))
+}
+
+fn is_form_request(req: &HttpRequest) -> bool {
+    header_ci(&req.headers, "content-type")
+        .is_some_and(|ct| ct.contains("application/x-www-form-urlencoded"))
+}
+
 fn handle_authed_http(
     state: &mut EdgeState,
     req: HttpRequest,
@@ -102,6 +158,7 @@ fn handle_authed_http(
     ctx: &mut Ctx,
 ) -> (EdgeState, Vec<Cmd>) {
     match (req.method.as_str(), req.path.as_str()) {
+        // ── Sessions ──
         ("POST", "/api/messages") => {
             let new_id = format!("web:{}", ctx.uuid_v4());
             (
@@ -122,8 +179,7 @@ fn handle_authed_http(
             )
         }
         ("GET", path) if path.starts_with("/sessions/") => {
-            let raw_id = path.trim_start_matches("/sessions/");
-            let session_id = percent_decode(raw_id);
+            let session_id = percent_decode(path.trim_start_matches("/sessions/"));
             if session_id.is_empty() {
                 return (
                     state.clone(),
@@ -154,6 +210,283 @@ fn handle_authed_http(
                 handle_api_message(&req, worker, Some(session_id), ctx),
             )
         }
+
+        // ── Dynamic Agents ──
+        ("GET", "/agents") | ("GET", "/api/agents") => {
+            state.pending = PendingUi::CatalogList {
+                req_id: req.id,
+                want_json: want_json || req.path == "/api/agents",
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::ListAgents)],
+            )
+        }
+        ("POST", "/api/agents") => {
+            let form = is_form_request(&req);
+            let parsed = if form {
+                let f = parse_form_urlencoded(&req.body);
+                f.get("name").cloned().map(|name| AgentDef {
+                    name,
+                    description: f.get("description").cloned().unwrap_or_default(),
+                    soul_md: f.get("soul_md").cloned().unwrap_or_default(),
+                    harness: f.get("harness").cloned().unwrap_or_default(),
+                    model: f.get("model").cloned().unwrap_or_default(),
+                    skills: f
+                        .get("skills")
+                        .map(|s| {
+                            s.split(',')
+                                .map(|x| x.trim().to_string())
+                                .filter(|x| !x.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    updated_at_ms: 0,
+                })
+            } else {
+                serde_json::from_slice::<AgentDef>(&req.body).ok()
+            };
+            let Some(agent) = parsed else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "invalid agent"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: form.then(|| "/agents".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::UpsertAgent(agent))],
+            )
+        }
+        ("POST", path) if path.starts_with("/api/agents/") && path.ends_with("/delete") => {
+            let name = percent_decode(
+                path.trim_start_matches("/api/agents/")
+                    .trim_end_matches("/delete"),
+            );
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: (!want_json).then(|| "/agents".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::DeleteAgent { name })],
+            )
+        }
+
+        // ── Dynamic Skills ──
+        ("GET", "/skills") | ("GET", "/api/skills") => {
+            state.pending = PendingUi::CatalogList {
+                req_id: req.id,
+                want_json: want_json || req.path == "/api/skills",
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::ListSkills)],
+            )
+        }
+        ("POST", "/api/skills") => {
+            let form = is_form_request(&req);
+            let parsed = if form {
+                let f = parse_form_urlencoded(&req.body);
+                f.get("name").cloned().map(|name| SkillDef {
+                    name,
+                    description: f.get("description").cloned().unwrap_or_default(),
+                    content_md: f.get("content_md").cloned().unwrap_or_default(),
+                    updated_at_ms: 0,
+                })
+            } else {
+                serde_json::from_slice::<SkillDef>(&req.body).ok()
+            };
+            let Some(skill) = parsed else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "invalid skill"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: form.then(|| "/skills".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::UpsertSkill(skill))],
+            )
+        }
+        ("POST", path) if path.starts_with("/api/skills/") && path.ends_with("/delete") => {
+            let name = percent_decode(
+                path.trim_start_matches("/api/skills/")
+                    .trim_end_matches("/delete"),
+            );
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: (!want_json).then(|| "/skills".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::DeleteSkill { name })],
+            )
+        }
+
+        // ── Shared Memories ──
+        ("GET", "/memories") | ("GET", "/api/memories") => {
+            let scope = req.query.get("scope").cloned();
+            state.pending = PendingUi::CatalogList {
+                req_id: req.id,
+                want_json: want_json || req.path == "/api/memories",
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::ListMemories { scope })],
+            )
+        }
+        ("POST", "/api/memories") => {
+            let form = is_form_request(&req);
+            let parsed = if form {
+                let f = parse_form_urlencoded(&req.body);
+                f.get("key").cloned().map(|key| MemoryEntry {
+                    scope: f.get("scope").cloned().unwrap_or_else(|| "global".into()),
+                    key,
+                    content_md: f.get("content_md").cloned().unwrap_or_default(),
+                    updated_at_ms: 0,
+                })
+            } else {
+                serde_json::from_slice::<MemoryEntry>(&req.body).ok()
+            };
+            let Some(memory) = parsed else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "invalid memory"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: form.then(|| "/memories".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::UpsertMemory(memory))],
+            )
+        }
+        ("POST", "/api/memories/delete") => {
+            let form = is_form_request(&req);
+            let parsed = if form {
+                let f = parse_form_urlencoded(&req.body);
+                match (f.get("scope"), f.get("key")) {
+                    (Some(scope), Some(key)) => Some(DeleteMemoryBody {
+                        scope: scope.clone(),
+                        key: key.clone(),
+                    }),
+                    _ => None,
+                }
+            } else {
+                serde_json::from_slice::<DeleteMemoryBody>(&req.body).ok()
+            };
+            let Some(del) = parsed else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "missing scope/key"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: form.then(|| "/memories".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(
+                    worker,
+                    &CatalogQuery::DeleteMemory {
+                        scope: del.scope,
+                        key: del.key,
+                    },
+                )],
+            )
+        }
+
+        // ── Published CAS Pages ──
+        ("GET", "/pages") | ("GET", "/api/pages") => {
+            state.pending = PendingUi::CatalogList {
+                req_id: req.id,
+                want_json: want_json || req.path == "/api/pages",
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::ListPages)],
+            )
+        }
+        ("GET", path) if path.starts_with("/pages/") => {
+            let slug = percent_decode(path.trim_start_matches("/pages/"));
+            state.pending = PendingUi::PageLookup { req_id: req.id };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::GetPage { slug })],
+            )
+        }
+        ("POST", "/api/pages") => {
+            let form = is_form_request(&req);
+            let parsed = if form {
+                let f = parse_form_urlencoded(&req.body);
+                match (f.get("slug"), f.get("html")) {
+                    (Some(slug), Some(html)) => Some(ApiPageBody {
+                        slug: slug.clone(),
+                        title: f.get("title").cloned().unwrap_or_default(),
+                        html: html.clone(),
+                        session_id: f.get("session_id").cloned().unwrap_or_default(),
+                    }),
+                    _ => None,
+                }
+            } else {
+                serde_json::from_slice::<ApiPageBody>(&req.body).ok()
+            };
+            let Some(page) = parsed else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "expected slug + html"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::PageStoreCas {
+                req_id: req.id,
+                worker: worker.to_string(),
+                slug: page.slug,
+                title: page.title,
+                session_id: page.session_id,
+                redirect_to: form.then(|| "/pages".into()),
+            };
+            (state.clone(), vec![Cmd::cas_put(1, page.html.into_bytes())])
+        }
+        ("POST", path) if path.starts_with("/api/pages/") && path.ends_with("/delete") => {
+            let slug = percent_decode(
+                path.trim_start_matches("/api/pages/")
+                    .trim_end_matches("/delete"),
+            );
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: (!want_json).then(|| "/pages".into()),
+            };
+            (
+                state.clone(),
+                vec![call_catalog(worker, &CatalogQuery::DeletePage { slug })],
+            )
+        }
+
         _ => (
             state.clone(),
             vec![Cmd::reply_http(
@@ -284,7 +617,6 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
         return vec![Cmd::reply_http(req.id, HttpResponse::text(401, reason))];
     }
 
-    // Ignore Slack retries; we ack immediately and persist in the Session DO.
     if header_ci(&req.headers, "x-slack-retry-num").is_some() {
         return vec![Cmd::reply_http(req.id, HttpResponse::text(200, "ok"))];
     }
@@ -317,9 +649,6 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
     {
         let is_dm = ev.channel_type.as_deref() == Some("im") || channel.starts_with('D');
         let is_mention = ev.kind == "app_mention";
-        // In channels (non-DM), top-level messages without @mention are ignored;
-        // replies inside a thread are routed with `only_if_active = true` so Djinn
-        // responds automatically in threads it already joined without re-tagging.
         let should_route = is_mention || is_dm || ev.thread_ts.is_some();
         let only_if_active = !is_mention && !is_dm;
 
@@ -336,6 +665,7 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
                 text,
                 reply_to_slack: true,
                 only_if_active,
+                agent_name: None,
             };
             let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
             let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -353,8 +683,7 @@ fn handle_api_message(
     default_session_id: Option<String>,
     ctx: &mut Ctx,
 ) -> Vec<Cmd> {
-    let is_form = header_ci(&req.headers, "content-type")
-        .is_some_and(|ct| ct.contains("application/x-www-form-urlencoded"));
+    let is_form = is_form_request(req);
 
     let parsed = if is_form {
         let fields = parse_form_urlencoded(&req.body);
@@ -362,6 +691,7 @@ fn handle_api_message(
             user: fields.get("user").cloned(),
             text,
             session_id: fields.get("session_id").cloned(),
+            agent_name: fields.get("agent_name").cloned(),
         })
     } else {
         serde_json::from_slice::<ApiMessageBody>(&req.body).ok()
@@ -393,21 +723,13 @@ fn handle_api_message(
         text,
         reply_to_slack: false,
         only_if_active: false,
+        agent_name: body.agent_name,
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();
 
     let resp = if is_form {
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "location".into(),
-            format!("/sessions/{}", percent_encode_path(&session_id)),
-        );
-        HttpResponse {
-            status: 303,
-            headers,
-            body: Vec::new(),
-        }
+        redirect_303(&format!("/sessions/{}", percent_encode_path(&session_id)))
     } else {
         HttpResponse::json(
             202,
@@ -418,7 +740,17 @@ fn handle_api_message(
     vec![Cmd::cast_do(target, payload), Cmd::reply_http(req.id, resp)]
 }
 
-fn handle_ui_result(state: EdgeState, result: EffectOutput) -> (EdgeState, Vec<Cmd>) {
+fn redirect_303(loc: &str) -> HttpResponse {
+    let mut headers = BTreeMap::new();
+    headers.insert("location".into(), loc.to_string());
+    HttpResponse {
+        status: 303,
+        headers,
+        body: Vec::new(),
+    }
+}
+
+fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, Vec<Cmd>) {
     match (state.pending.clone(), result) {
         (PendingUi::Index { req_id, want_json }, EffectOutput::DoReply { payload }) => {
             let list: Vec<SessionSummary> = serde_json::from_slice(&payload).unwrap_or_default();
@@ -448,14 +780,139 @@ fn handle_ui_result(state: EdgeState, result: EffectOutput) -> (EdgeState, Vec<C
                 ),
             }
         }
+        (PendingUi::CatalogList { req_id, want_json }, EffectOutput::DoReply { payload }) => {
+            let resp = match serde_json::from_slice::<CatalogReply>(&payload) {
+                Ok(CatalogReply::Agents(list)) => {
+                    if want_json {
+                        HttpResponse::json(200, &list)
+                    } else {
+                        HttpResponse::html(200, render_agents(&list))
+                    }
+                }
+                Ok(CatalogReply::Skills(list)) => {
+                    if want_json {
+                        HttpResponse::json(200, &list)
+                    } else {
+                        HttpResponse::html(200, render_skills(&list))
+                    }
+                }
+                Ok(CatalogReply::Memories(list)) => {
+                    if want_json {
+                        HttpResponse::json(200, &list)
+                    } else {
+                        HttpResponse::html(200, render_memories(&list))
+                    }
+                }
+                Ok(CatalogReply::Pages(list)) => {
+                    if want_json {
+                        HttpResponse::json(200, &list)
+                    } else {
+                        HttpResponse::html(200, render_pages(&list))
+                    }
+                }
+                Ok(CatalogReply::Err(e)) => HttpResponse::text(500, format!("catalog error: {e}")),
+                Ok(_) => HttpResponse::text(500, "unexpected catalog reply"),
+                Err(e) => HttpResponse::text(500, format!("decode catalog reply: {e}")),
+            };
+            (state, vec![Cmd::reply_http(req_id, resp)])
+        }
         (
-            PendingUi::Index { req_id, .. } | PendingUi::Session { req_id, .. },
-            EffectOutput::DoErr(e),
+            PendingUi::CatalogWrite {
+                req_id,
+                redirect_to,
+            },
+            EffectOutput::DoReply { payload },
+        ) => {
+            let resp = match serde_json::from_slice::<CatalogReply>(&payload) {
+                Ok(CatalogReply::Ok) => match redirect_to {
+                    Some(loc) => redirect_303(&loc),
+                    None => HttpResponse::json(200, &serde_json::json!({ "ok": true })),
+                },
+                Ok(CatalogReply::Err(e)) => HttpResponse::text(400, e),
+                _ => HttpResponse::text(500, "unexpected catalog write reply"),
+            };
+            (state, vec![Cmd::reply_http(req_id, resp)])
+        }
+        (PendingUi::PageLookup { req_id }, EffectOutput::DoReply { payload }) => {
+            match serde_json::from_slice::<CatalogReply>(&payload) {
+                Ok(CatalogReply::Page(Some(page))) => {
+                    state.pending = PendingUi::PageHtml { req_id };
+                    (state, vec![Cmd::cas_get(2, page.cas_digest)])
+                }
+                Ok(CatalogReply::Page(None)) => (
+                    state,
+                    vec![Cmd::reply_http(
+                        req_id,
+                        HttpResponse::text(404, "page not found"),
+                    )],
+                ),
+                Ok(CatalogReply::Err(e)) => (
+                    state,
+                    vec![Cmd::reply_http(req_id, HttpResponse::text(500, e))],
+                ),
+                _ => (
+                    state,
+                    vec![Cmd::reply_http(
+                        req_id,
+                        HttpResponse::text(500, "unexpected page lookup reply"),
+                    )],
+                ),
+            }
+        }
+        (PendingUi::PageHtml { req_id }, EffectOutput::CasBytes { data, .. }) => (
+            state,
+            vec![Cmd::reply_http(
+                req_id,
+                HttpResponse::html(200, String::from_utf8_lossy(&data)),
+            )],
+        ),
+        (PendingUi::PageHtml { req_id }, EffectOutput::CasNotFound) => (
+            state,
+            vec![Cmd::reply_http(
+                req_id,
+                HttpResponse::text(404, "page blob not found in CAS"),
+            )],
+        ),
+        (
+            PendingUi::PageStoreCas {
+                req_id,
+                worker,
+                slug,
+                title,
+                session_id,
+                redirect_to,
+            },
+            EffectOutput::CasPutOk { digest },
+        ) => {
+            state.pending = PendingUi::CatalogWrite {
+                req_id,
+                redirect_to,
+            };
+            let target = ObjectKey::new(worker, CATALOG_CLASS, CATALOG_ID);
+            let payload = serde_json::to_vec(&CatalogQuery::UpsertPage(PageEntry {
+                slug,
+                title,
+                cas_digest: digest,
+                session_id,
+                updated_at_ms: 0,
+            }))
+            .unwrap_or_default();
+            (state, vec![Cmd::call_do(2, target, payload, Some(5_000))])
+        }
+        (
+            PendingUi::Index { req_id, .. }
+            | PendingUi::Session { req_id, .. }
+            | PendingUi::CatalogList { req_id, .. }
+            | PendingUi::CatalogWrite { req_id, .. }
+            | PendingUi::PageLookup { req_id }
+            | PendingUi::PageHtml { req_id }
+            | PendingUi::PageStoreCas { req_id, .. },
+            EffectOutput::DoErr(e) | EffectOutput::CasErr(e),
         ) => (
             state,
             vec![Cmd::reply_http(
                 req_id,
-                HttpResponse::text(502, format!("DO call failed: {e}")),
+                HttpResponse::text(502, format!("backend failed: {e}")),
             )],
         ),
         _ => (state, Vec::new()),
@@ -582,7 +1039,7 @@ mod tests {
         let cmds = h.send(Msg::Http(req));
         assert!(!cmds.iter().any(|c| matches!(c, Cmd::CastDo { .. })));
 
-        // 4. Untagged channel thread reply routes with `only_if_active = true` and same ts dedupe key.
+        // 4. Untagged channel thread reply routes with `only_if_active = true`.
         let ch_reply = br#"{"type":"event_callback","event_id":"Ev101","event":{"type":"message","channel":"C42","channel_type":"channel","user":"U7","text":"follow up","ts":"1700.7","thread_ts":"1700.1"}}"#;
         let mut req = HttpRequest::post(4, "/slack/events", ch_reply.to_vec());
         req.headers

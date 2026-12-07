@@ -127,6 +127,8 @@
           };
 
           appSpec = ak.mkApp {
+            databases.djinn = ak.mkDatabase { };
+
             workers.djinn = ak.mkWorker {
               wasm_path = "${djinn-worker-wasm}/lib/djinn_worker.wasm";
               routes = [
@@ -138,11 +140,13 @@
               do_classes = [
                 (ak.mkDo { name = "Session"; })
                 (ak.mkDo { name = "Index"; })
+                (ak.mkDo { name = "Catalog"; })
               ];
               env = {
                 DJINN_WORKER_NAME = "djinn";
                 DJINN_RUNNER_JOB = "djinn-runner";
                 DJINN_HARNESS = "claude";
+                DJINN_DB_NAME = "djinn";
                 ALAKIR_API_URL = "http://127.0.0.1:7400,http://10.20.1.10:7400,http://10.20.1.11:7400,http://10.20.1.12:7400";
               };
               secret_env = {
@@ -156,6 +160,7 @@
                   "djinn/slack_bot_token"
                   "djinn/alakir_api_token"
                 ];
+                databases = [ "djinn" ];
                 cas = [
                   "read"
                   "write"
@@ -172,6 +177,14 @@
                   {
                     worker = "djinn";
                     class = "Index";
+                    ops = [
+                      "call"
+                      "cast"
+                    ];
+                  }
+                  {
+                    worker = "djinn";
+                    class = "Catalog";
                     ops = [
                       "call"
                       "cast"

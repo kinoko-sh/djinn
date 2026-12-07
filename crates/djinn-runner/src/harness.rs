@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use djinn_proto::{SessionArchive, TurnInput};
+use djinn_proto::{MemoryEntry, SessionArchive, SkillDef, TurnInput};
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
@@ -142,6 +142,68 @@ fn configure_git_home(home_dir: &Path) -> io::Result<()> {
     fs::write(home_dir.join(".gitconfig"), cfg)
 }
 
+fn sanitize_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "skill".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn hydrate_skills_and_memories(
+    work_dir: &Path,
+    skills: &[SkillDef],
+    memories: &[MemoryEntry],
+) -> io::Result<()> {
+    let skills_root = work_dir.join(".claude").join("skills");
+    if skills_root.exists() {
+        let _ = fs::remove_dir_all(&skills_root);
+    }
+    if !skills.is_empty() {
+        fs::create_dir_all(&skills_root)?;
+        for s in skills {
+            let dir = skills_root.join(sanitize_name(&s.name));
+            fs::create_dir_all(&dir)?;
+            let body = if s.content_md.trim_start().starts_with("---") {
+                s.content_md.clone()
+            } else {
+                let desc = s.description.replace('\n', " ");
+                format!(
+                    "---\nname: {}\ndescription: {}\n---\n\n{}\n",
+                    s.name, desc, s.content_md
+                )
+            };
+            fs::write(dir.join("SKILL.md"), body)?;
+        }
+    }
+
+    let claude_md = work_dir.join("CLAUDE.md");
+    if memories.is_empty() {
+        let _ = fs::remove_file(&claude_md);
+    } else {
+        let mut md = String::from("# Shared Djinn Memory\n\n");
+        for m in memories {
+            md.push_str(&format!(
+                "## [{}] {}\n\n{}\n\n",
+                m.scope, m.key, m.content_md
+            ));
+        }
+        fs::write(&claude_md, md)?;
+    }
+    Ok(())
+}
+
 impl Harness for ClaudeHarness {
     fn run(
         &self,
@@ -154,6 +216,8 @@ impl Harness for ClaudeHarness {
         fs::create_dir_all(&projects_root)
             .map_err(|e| format!("create claude projects dir: {e}"))?;
         configure_git_home(&self.home_dir).map_err(|e| format!("write gitconfig: {e}"))?;
+        hydrate_skills_and_memories(&self.work_dir, &input.skills, &input.memories)
+            .map_err(|e| format!("hydrate skills/memories: {e}"))?;
 
         if let Some(archive) = prior_archive {
             restore_archive(&projects_root, archive)
@@ -175,6 +239,16 @@ impl Harness for ClaudeHarness {
         }
         if let Some(mode) = &self.permission_mode {
             cmd.arg("--permission-mode").arg(mode);
+        }
+        if let Some(model) = &input.model
+            && !model.is_empty()
+        {
+            cmd.arg("--model").arg(model);
+        }
+        if let Some(sys) = &input.system_prompt
+            && !sys.is_empty()
+        {
+            cmd.arg("--append-system-prompt").arg(sys);
         }
         // If CLAUDE_CODE_OAUTH_TOKEN is set, make sure an empty/stray ANTHROPIC_API_KEY
         // does not override subscription auth.
@@ -345,11 +419,45 @@ mod tests {
             harness: "echo".into(),
             claude_session_id: None,
             session_cas: None,
+            model: None,
+            system_prompt: None,
+            skills: vec![],
+            memories: vec![],
         };
         let out1 = h.run(&input, None).unwrap();
         assert_eq!(out1.reply, "echo (turn 1): hi");
         let out2 = h.run(&input, out1.archive.as_ref()).unwrap();
         assert_eq!(out2.reply, "echo (turn 2): hi");
         assert_eq!(out2.archive.unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn hydrates_skills_and_memories_into_workdir() {
+        let tmp = std::env::temp_dir().join(format!("djinn-hydrate-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let skills = vec![SkillDef {
+            name: "rust style".into(),
+            description: "Rust conventions".into(),
+            content_md: "Always run clippy.".into(),
+            updated_at_ms: 1,
+        }];
+        let memories = vec![MemoryEntry {
+            scope: "global".into(),
+            key: "infra".into(),
+            content_md: "Cluster runs on UpCloud.".into(),
+            updated_at_ms: 2,
+        }];
+        hydrate_skills_and_memories(&tmp, &skills, &memories).unwrap();
+
+        let skill_md = fs::read_to_string(tmp.join(".claude/skills/rust-style/SKILL.md")).unwrap();
+        assert!(skill_md.contains("name: rust style"));
+        assert!(skill_md.contains("Always run clippy."));
+        let claude_md = fs::read_to_string(tmp.join("CLAUDE.md")).unwrap();
+        assert!(claude_md.contains("[global] infra"));
+        assert!(claude_md.contains("Cluster runs on UpCloud."));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,5 +1,6 @@
-//! Djinn Wasm bundle exporting `EdgeWorker` (default), `Session` DO, and `Index` DO.
+//! Djinn Wasm bundle exporting `EdgeWorker` (default), `Session` DO, `Index` DO, and `Catalog` DO.
 
+pub mod catalog;
 pub mod edge;
 pub mod index;
 pub mod session;
@@ -13,5 +14,6 @@ export_worker! {
     classes: {
         "Session" => crate::session::SessionActor,
         "Index" => crate::index::IndexActor,
+        "Catalog" => crate::catalog::CatalogActor,
     }
 }

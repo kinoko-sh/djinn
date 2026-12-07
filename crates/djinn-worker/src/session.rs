@@ -12,8 +12,9 @@ use alakir_sdk::{
     Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx,
 };
 use djinn_proto::{
-    INDEX_CLASS, INDEX_ID, IndexMsg, QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery,
-    SessionSnapshot, SessionStatus, SessionSummary, Turn, TurnInput, TurnRole, WORKER_NAME_DEFAULT,
+    CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID, IndexMsg,
+    QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery, SessionSnapshot, SessionStatus,
+    SessionSummary, Turn, TurnContext, TurnInput, TurnRole, WORKER_NAME_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,7 @@ const DEFAULT_HARNESS: &str = "claude";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum RunPhase {
+    HydratingContext,
     StoringInput,
     SpawningJob,
     Running,
@@ -38,6 +40,10 @@ struct ActiveRun {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PendingEffect {
+    HydrateContext {
+        run_id: String,
+        prompt: String,
+    },
     StoreTurnInput {
         run_id: String,
     },
@@ -68,6 +74,8 @@ pub struct SessionState {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub total_cost_micro_usd: u64,
+    #[serde(default)]
+    pub agent_name: Option<String>,
 }
 
 impl SessionState {
@@ -103,6 +111,7 @@ impl SessionState {
             last_preview,
             updated_at_ms: self.updated_at_ms,
             total_cost_micro_usd: self.total_cost_micro_usd,
+            agent_name: self.agent_name.clone(),
         }
     }
 
@@ -120,6 +129,7 @@ impl SessionState {
             turns: self.turns.clone(),
             updated_at_ms: self.updated_at_ms,
             total_cost_micro_usd: self.total_cost_micro_usd,
+            agent_name: self.agent_name.clone(),
         }
     }
 }
@@ -148,6 +158,7 @@ impl Actor for SessionActor {
                         text,
                         reply_to_slack,
                         only_if_active,
+                        agent_name,
                     }) => {
                         handle_user_message(
                             &mut state,
@@ -158,6 +169,7 @@ impl Actor for SessionActor {
                             text,
                             reply_to_slack,
                             only_if_active,
+                            agent_name,
                             ctx,
                             &mut cmds,
                         );
@@ -249,6 +261,21 @@ struct RunMetrics {
     duration_ms: Option<u64>,
 }
 
+fn parse_agent_prefix(text: &str) -> (Option<String>, String) {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("/agent ") {
+        let rest = rest.trim_start();
+        if let Some((name, prompt)) = rest.split_once(char::is_whitespace) {
+            let name = name.trim();
+            let prompt = prompt.trim();
+            if !name.is_empty() && !prompt.is_empty() {
+                return (Some(name.to_string()), prompt.to_string());
+            }
+        }
+    }
+    (None, trimmed.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_user_message(
     state: &mut SessionState,
@@ -259,6 +286,7 @@ fn handle_user_message(
     text: String,
     reply_to_slack: bool,
     only_if_active: bool,
+    agent_name: Option<String>,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -278,6 +306,11 @@ fn handle_user_message(
         }
     }
 
+    let (prefix_agent, clean_text) = parse_agent_prefix(&text);
+    if let Some(name) = agent_name.or(prefix_agent).filter(|s| !s.trim().is_empty()) {
+        state.agent_name = Some(name);
+    }
+
     if state.channel.is_empty() {
         state.channel = channel;
     }
@@ -290,7 +323,7 @@ fn handle_user_message(
     if state.active.is_some() {
         state.queue.push(QueuedMessage {
             user,
-            text,
+            text: clean_text,
             at_ms: ctx.now_ms(),
         });
         emit_index_upsert(state, ctx, cmds);
@@ -300,47 +333,25 @@ fn handle_user_message(
     state.turns.push(Turn {
         role: TurnRole::User,
         author: user,
-        text: text.clone(),
+        text: clean_text.clone(),
         at_ms: ctx.now_ms(),
         run_id: None,
         cost_micro_usd: None,
         num_turns: None,
         duration_ms: None,
     });
-    start_turn(state, text, ctx, cmds);
+    start_turn(state, clean_text, ctx, cmds);
     emit_index_upsert(state, ctx, cmds);
 }
 
 fn start_turn(state: &mut SessionState, prompt: String, ctx: &mut Ctx, cmds: &mut Vec<Cmd>) {
     let run_id = ctx.uuid_v4();
-    let worker_name = worker_name(ctx);
-    let harness = ctx
-        .env("DJINN_HARNESS")
-        .unwrap_or(DEFAULT_HARNESS)
-        .to_string();
-
-    let input = TurnInput {
-        run_id: run_id.clone(),
-        session_id: state.id.clone(),
-        worker_name,
-        prompt,
-        harness,
-        claude_session_id: state.claude_session_id.clone(),
-        session_cas: state.session_cas.clone(),
-    };
-    let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
-
     state.active = Some(ActiveRun {
         run_id: run_id.clone(),
         started_at_ms: ctx.now_ms(),
-        phase: RunPhase::StoringInput,
+        phase: RunPhase::HydratingContext,
     });
     state.updated_at_ms = ctx.now_ms();
-
-    let eff_id = state.alloc_effect(PendingEffect::StoreTurnInput {
-        run_id: run_id.clone(),
-    });
-    cmds.push(Cmd::cas_put(eff_id, input_bytes));
 
     let watchdog_ms = ctx
         .env("DJINN_WATCHDOG_MS")
@@ -350,6 +361,67 @@ fn start_turn(state: &mut SessionState, prompt: String, ctx: &mut Ctx, cmds: &mu
         ctx.now_ms().saturating_add(watchdog_ms),
         watchdog_tag(&run_id),
     ));
+
+    let target = ObjectKey::new(worker_name(ctx), CATALOG_CLASS, CATALOG_ID);
+    let payload = serde_json::to_vec(&CatalogQuery::HydrateTurn {
+        agent_name: state.agent_name.clone(),
+    })
+    .unwrap_or_default();
+    let eff_id = state.alloc_effect(PendingEffect::HydrateContext { run_id, prompt });
+    cmds.push(Cmd::call_do(eff_id, target, payload, Some(5_000)));
+}
+
+fn store_turn_input(
+    state: &mut SessionState,
+    run_id: String,
+    prompt: String,
+    turn_ctx: TurnContext,
+    ctx: &Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    let default_harness = ctx
+        .env("DJINN_HARNESS")
+        .unwrap_or(DEFAULT_HARNESS)
+        .to_string();
+    let harness = turn_ctx
+        .agent
+        .as_ref()
+        .map(|a| a.harness.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or(default_harness);
+    let model = turn_ctx
+        .agent
+        .as_ref()
+        .map(|a| a.model.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let system_prompt = turn_ctx
+        .agent
+        .as_ref()
+        .map(|a| a.soul_md.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let input = TurnInput {
+        run_id: run_id.clone(),
+        session_id: state.id.clone(),
+        worker_name: worker_name(ctx),
+        prompt,
+        harness,
+        claude_session_id: state.claude_session_id.clone(),
+        session_cas: state.session_cas.clone(),
+        model,
+        system_prompt,
+        skills: turn_ctx.skills,
+        memories: turn_ctx.memories,
+    };
+    let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
+    if let Some(active) = state.active.as_mut() {
+        active.phase = RunPhase::StoringInput;
+    }
+    let eff_id = state.alloc_effect(PendingEffect::StoreTurnInput { run_id });
+    cmds.push(Cmd::cas_put(eff_id, input_bytes));
 }
 
 fn handle_effect_result(
@@ -363,6 +435,29 @@ fn handle_effect_result(
         return;
     };
     match pending {
+        PendingEffect::HydrateContext { run_id, prompt } => {
+            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                return;
+            }
+            let turn_ctx = match result {
+                EffectOutput::DoReply { payload } => {
+                    match serde_json::from_slice::<CatalogReply>(&payload) {
+                        Ok(CatalogReply::TurnContext(tc)) => tc,
+                        Ok(CatalogReply::Err(e)) => {
+                            ctx.warn(format!("catalog hydrate error (continuing empty): {e}"));
+                            TurnContext::default()
+                        }
+                        _ => TurnContext::default(),
+                    }
+                }
+                EffectOutput::DoErr(e) => {
+                    ctx.warn(format!("catalog call failed (continuing empty): {e}"));
+                    TurnContext::default()
+                }
+                _ => TurnContext::default(),
+            };
+            store_turn_input(state, run_id, prompt, turn_ctx, ctx, cmds);
+        }
         PendingEffect::StoreTurnInput { run_id } => {
             if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
                 return;
@@ -691,21 +786,46 @@ mod tests {
         }
     }
 
+    fn complete_hydrate(
+        h: &mut TestHarness<SessionActor>,
+        cmds: &[Cmd],
+        tc: TurnContext,
+    ) -> Vec<Cmd> {
+        let hydrate_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CallDo { id, target, .. } if target.class == CATALOG_CLASS => Some(*id),
+                _ => None,
+            })
+            .expect("expected CallDo to Catalog");
+        h.send(Msg::EffectResult {
+            id: hydrate_id,
+            result: EffectOutput::DoReply {
+                payload: serde_json::to_vec(&CatalogReply::TurnContext(tc)).unwrap(),
+            },
+        })
+    }
+
     #[test]
     fn full_turn_queue_coalesce_and_dedupe() {
         let mut h = test_harness();
 
-        // 1. First user message puts turn input into CAS and sets watchdog alarm.
+        // 1. First user message hydrates context via Catalog, then puts TurnInput into CAS.
         let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
             event_id: "Ev1".into(),
             channel: "C1".into(),
             thread_ts: "1700.1".into(),
             user: "U1".into(),
-            text: "hello".into(),
+            text: "/agent reviewer hello".into(),
             reply_to_slack: true,
             only_if_active: false,
+            agent_name: None,
         }));
         assert_eq!(h.state.status(), SessionStatus::Running);
+        assert_eq!(h.state.agent_name.as_deref(), Some("reviewer"));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::SetAlarm { .. })));
+
+        let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let (cas_eff_id, run_id) = cmds
             .iter()
             .find_map(|c| match c {
@@ -717,7 +837,6 @@ mod tests {
                 _ => None,
             })
             .expect("expected CasPut");
-        assert!(cmds.iter().any(|c| matches!(c, Cmd::SetAlarm { .. })));
 
         // Duplicate event_id is ignored.
         let dup = h.send(cast_msg(&SessionMsg::UserMessage {
@@ -728,6 +847,7 @@ mod tests {
             text: "hello".into(),
             reply_to_slack: true,
             only_if_active: false,
+            agent_name: None,
         }));
         assert!(dup.is_empty());
 
@@ -768,6 +888,7 @@ mod tests {
             text: "also check tests".into(),
             reply_to_slack: true,
             only_if_active: true,
+            agent_name: None,
         }));
         h.send(cast_msg(&SessionMsg::UserMessage {
             event_id: "Ev3".into(),
@@ -777,6 +898,7 @@ mod tests {
             text: "and clippy".into(),
             reply_to_slack: true,
             only_if_active: true,
+            agent_name: None,
         }));
         assert_eq!(h.state.queue.len(), 2);
 
@@ -801,7 +923,8 @@ mod tests {
         assert!(h.state.queue.is_empty());
         assert_eq!(h.state.status(), SessionStatus::Running);
 
-        // Verify coalesced TurnInput carries prior session_id and session_cas.
+        // Complete turn 2 hydration -> verify coalesced TurnInput carries prior session_id & session_cas.
+        let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let next_input: TurnInput = cmds
             .iter()
             .find_map(|c| match c {
@@ -825,6 +948,7 @@ mod tests {
             text: "hang".into(),
             reply_to_slack: true,
             only_if_active: false,
+            agent_name: None,
         }));
         let alarm_tag = cmds
             .iter()
@@ -861,7 +985,9 @@ mod tests {
             text: "hi".into(),
             reply_to_slack: false,
             only_if_active: false,
+            agent_name: None,
         }));
+        let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let cas_id = cmds
             .iter()
             .find_map(|c| match c {
@@ -917,6 +1043,7 @@ mod tests {
             text: "unrelated human chat".into(),
             reply_to_slack: true,
             only_if_active: true,
+            agent_name: None,
         }));
         assert!(cmds.is_empty());
         assert!(h.state.turns.is_empty());
@@ -930,6 +1057,7 @@ mod tests {
             text: "help me".into(),
             reply_to_slack: true,
             only_if_active: false,
+            agent_name: None,
         }));
         assert!(!cmds.is_empty());
         assert_eq!(h.state.status(), SessionStatus::Running);
@@ -943,6 +1071,7 @@ mod tests {
             text: "follow up without tagging".into(),
             reply_to_slack: true,
             only_if_active: true,
+            agent_name: None,
         }));
         assert_eq!(h.state.queue.len(), 1);
     }
