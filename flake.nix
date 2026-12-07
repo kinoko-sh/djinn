@@ -45,7 +45,11 @@
           };
           craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
 
-          rawSrc = craneLib.cleanCargoSource ./.;
+          htmlFilter = path: _type: builtins.match ".*\\.html$" path != null;
+          rawSrc = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type: (htmlFilter path type) || (craneLib.filterCargoSources path type);
+          };
           rawDummySrc = craneLib.mkDummySrc { src = rawSrc; };
 
           # Patch relative ../alakir path inside Cargo.toml to the pinned flake input (zero IFD).

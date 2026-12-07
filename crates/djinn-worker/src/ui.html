@@ -1,0 +1,2356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Djinn — Control Plane</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath fill='%2310263A' d='M9 0h2v2H9zM11 2h2v2h-2zM9 4h2v2H9zM8 6h6v1H8zM7 7h8v1H7zM4 8h13v1h2v1h-2v2h-2v2H7v-2H5v-1H2v-2h2zM3 9v1h1V9zM17 9v1h1V9zM6 15h10v2H6z'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --paper: #f6f4ee;
+    --rail: #eeebe2;
+    --surface: #fdfcfa;
+    --surface-2: #f2efe7;
+    --ink: #10263a;
+    --ink-2: #3b4f63;
+    --mut: #6c7c8c;
+    --rule: #d8d4c8;
+    --rule-2: #e6e2d8;
+    --accent: #1b4fd8;
+    --ok: #157a3c;
+    --warn: #9a5b00;
+    --bad: #b42318;
+    --purp: #6d3eb5;
+    --teal: #0f766e;
+    --code-bg: #10263a;
+    --code-fg: #eaf0f6;
+
+    /* Crisp 4x4 Bayer pixel dither textures (1:1 CSS px, zero blur) */
+    --dither-stone-xs: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a9384' fill-opacity='0.34'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a9384' fill-opacity='0.34'/%3E%3C/svg%3E");
+    --dither-stone-sm: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%238c8576' fill-opacity='0.44'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%238c8576' fill-opacity='0.44'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%238c8576' fill-opacity='0.22'/%3E%3Crect x='0' y='2' width='1' height='1' fill='%238c8576' fill-opacity='0.22'/%3E%3C/svg%3E");
+    --dither-stone-sel: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23787163' fill-opacity='0.42'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23787163' fill-opacity='0.42'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%2310263a' fill-opacity='0.14'/%3E%3Crect x='0' y='2' width='1' height='1' fill='%2310263a' fill-opacity='0.14'/%3E%3C/svg%3E");
+    --dither-ink-dense: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='%2310263a'/%3E%3Crect x='0' y='0' width='1' height='1' fill='%23294661'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23294661'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%231c364f'/%3E%3C/svg%3E");
+    --dither-ok: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23157a3c' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23157a3c' fill-opacity='0.26'/%3E%3C/svg%3E");
+    --dither-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3C/svg%3E");
+    --dither-bad: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3C/svg%3E");
+    --dither-accent: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%231b4fd8' fill-opacity='0.22'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%231b4fd8' fill-opacity='0.22'/%3E%3C/svg%3E");
+    --dither-purp: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%236d3eb5' fill-opacity='0.24'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%236d3eb5' fill-opacity='0.24'/%3E%3C/svg%3E");
+    --dither-teal: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%230f766e' fill-opacity='0.24'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%230f766e' fill-opacity='0.24'/%3E%3C/svg%3E");
+
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    height: 100%; margin: 0;
+    background: var(--paper); color: var(--ink);
+    font-family: var(--sans); font-size: 13.5px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre, .mono { font-family: var(--mono); }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .mut { color: var(--mut); }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+
+  /* App Shell */
+  .shell { display: flex; height: 100vh; overflow: hidden; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 244px; min-width: 244px;
+    background: var(--rail); border-right: 1px solid var(--rule);
+    display: flex; flex-direction: column;
+  }
+  .brand {
+    height: 52px; padding: 0 15px; border-bottom: 1px solid var(--rule);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand-mark {
+    display: flex; align-items: center; gap: 9px;
+    font-family: var(--mono); font-weight: 700; font-size: 14px; letter-spacing: 0.1em;
+    cursor: pointer; color: var(--ink);
+  }
+  .brand-mark svg { width: 22px; height: 18px; display: block; image-rendering: pixelated; }
+  .host-tag {
+    font-family: var(--mono); font-size: 10px; color: var(--mut);
+    background: var(--paper); border: 1px solid var(--rule); border-radius: 2px;
+    padding: 1px 5px; max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  .nav { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; }
+  .nav-sec {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--mut);
+    padding: 11px 8px 5px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .nav-sec:first-child { padding-top: 2px; }
+  .nav-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6.5px 9px; border-radius: 3px; cursor: pointer;
+    color: var(--ink-2); font-size: 13px; font-weight: 500;
+    border: 1px solid transparent; margin-bottom: 2px; user-select: none;
+  }
+  .nav-item:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); color: var(--ink); }
+  .nav-item.active {
+    background-color: var(--surface); background-image: var(--dither-stone-sel);
+    color: var(--ink); font-weight: 700; border-color: #9e9788;
+  }
+  .nav-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .nav-ico { width: 15px; text-align: center; font-family: var(--mono); font-size: 12px; color: var(--mut); flex-shrink: 0; }
+  .nav-item.active .nav-ico { color: var(--ink); }
+  .nav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nav-meta { font-family: var(--mono); font-size: 10.5px; color: var(--mut); flex-shrink: 0; }
+  .nav-meta.live {
+    color: var(--accent); background: var(--surface); background-image: var(--dither-accent);
+    border: 1px solid rgba(27,79,216,0.34); border-radius: 2px; padding: 0 5px; font-weight: 700;
+  }
+
+  .nav-thread {
+    display: flex; flex-direction: column; gap: 1px;
+    padding: 6px 9px; border-radius: 3px; cursor: pointer;
+    border: 1px solid transparent; margin-bottom: 2px;
+  }
+  .nav-thread:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .nav-thread.active { background-color: var(--surface); background-image: var(--dither-stone-sel); border-color: #9e9788; }
+  .nav-thread-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .nav-thread-title { font-size: 12px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .nav-thread-sub { font-family: var(--mono); font-size: 10px; color: var(--mut); padding-left: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--mut); display: inline-block; }
+  .dot-ok { background: var(--ok); }
+  .dot-run { background: var(--accent); box-shadow: 0 0 0 2px rgba(27,79,216,0.22); animation: pulse 1.6s infinite; }
+  .dot-warn { background: #c27803; }
+  .dot-bad { background: var(--bad); }
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(27,79,216,0.38); }
+    50% { box-shadow: 0 0 0 4px rgba(27,79,216,0.08); }
+  }
+
+  .sidebar-foot {
+    padding: 10px 13px; border-top: 1px solid var(--rule);
+    font-family: var(--mono); font-size: 11px; color: var(--mut);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .foot-link { color: var(--mut); cursor: pointer; background: none; border: 0; padding: 0; font: inherit; }
+  .foot-link:hover { color: var(--ink); text-decoration: underline; }
+
+  /* Main Area */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  .topbar {
+    height: 52px; padding: 0 24px;
+    background: var(--paper); border-bottom: 1px solid var(--rule);
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    flex-shrink: 0;
+  }
+  .crumb {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 14px; font-weight: 700; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .crumb a { color: var(--mut); font-weight: 500; cursor: pointer; }
+  .crumb a:hover { color: var(--ink); text-decoration: underline; }
+  .crumb .sep { color: var(--mut); font-weight: 400; }
+  .crumb .sub { font-family: var(--mono); font-size: 11.5px; font-weight: 500; color: var(--mut); }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  .kbd-btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 10px; border: 1px solid var(--rule); border-radius: 3px;
+    background: var(--surface); color: var(--mut); font-size: 12px; cursor: pointer;
+    min-width: 190px; justify-content: space-between;
+  }
+  .kbd-btn:hover { border-color: var(--ink); color: var(--ink); }
+  .kbd {
+    font-family: var(--mono); font-size: 10px; color: var(--ink-2);
+    background: var(--paper); border: 1px solid var(--rule); border-radius: 2px;
+    padding: 0 4px;
+  }
+
+  .content { flex: 1; overflow-y: auto; padding: 20px 24px 36px; }
+  .content.flush { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+
+  /* Buttons & Inputs */
+  .btn {
+    padding: 6px 12px; font-size: 12.5px; font-weight: 600;
+    border: 1px solid var(--rule); border-radius: 3px;
+    background: var(--surface); color: var(--ink); cursor: pointer;
+    font-family: var(--sans); display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { border-color: var(--ink); background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-sm { padding: 4px 9px; font-size: 11.5px; }
+  .btn-xs { padding: 2px 7px; font-size: 11px; }
+  .btn-ink { background-color: var(--ink); background-image: var(--dither-ink-dense); color: var(--paper); border-color: var(--ink); }
+  .btn-ink:hover { background-color: #18344f; background-image: var(--dither-ink-dense); color: var(--paper); }
+  .btn-danger { color: var(--bad); border-color: rgba(180,35,24,0.38); background-color: var(--surface); background-image: var(--dither-bad); }
+  .btn-danger:hover { border-color: var(--bad); }
+  .btn-on { background-color: var(--paper); background-image: var(--dither-stone-sel); border-color: var(--ink); color: var(--ink); font-weight: 700; }
+
+  input[type=text], input[type=password], select, textarea {
+    padding: 6px 9px; font-family: var(--mono); font-size: 12px;
+    border: 1px solid var(--rule); border-radius: 3px;
+    background: var(--surface); color: var(--ink);
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--ink); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    padding: 2px 7px; border-radius: 2px; border: 1px solid transparent;
+    background-color: var(--surface); white-space: nowrap;
+  }
+  .b-ok { color: var(--ok); background-image: var(--dither-ok); border-color: rgba(21,122,60,0.32); }
+  .b-run { color: var(--accent); background-image: var(--dither-accent); border-color: rgba(27,79,216,0.34); }
+  .b-warn { color: var(--warn); background-image: var(--dither-warn); border-color: rgba(154,91,0,0.34); }
+  .b-bad { color: var(--bad); background-image: var(--dither-bad); border-color: rgba(180,35,24,0.35); }
+  .b-purp { color: var(--purp); background-image: var(--dither-purp); border-color: rgba(109,62,181,0.34); }
+  .b-teal { color: var(--teal); background-image: var(--dither-teal); border-color: rgba(15,118,110,0.36); }
+  .b-mut { color: var(--ink-2); background-image: var(--dither-stone-sm); border-color: var(--rule); }
+  .b-type { color: var(--ink-2); background-image: var(--dither-stone-xs); border-color: var(--rule); font-size: 10px; padding: 1px 5px; }
+
+  /* Sparkline KPI Grid */
+  .spark-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+  .spark-card {
+    background: var(--surface); border: 1px solid var(--rule); border-top: 2px solid var(--ink);
+    border-radius: 3px; padding: 11px 13px 10px;
+  }
+  .spark-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 2px; gap: 6px; }
+  .spark-lbl { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--mut); }
+  .spark-delta { font-family: var(--mono); font-size: 10.5px; color: var(--mut); }
+  .spark-delta.ok { color: var(--ok); font-weight: 600; }
+  .spark-delta.run { color: var(--accent); font-weight: 600; }
+  .spark-val { font-family: var(--mono); font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 6px; }
+  .stone-spark { display: block; width: 100%; height: 28px; background: var(--paper); border: 1px solid var(--rule-2); border-radius: 2px; }
+  .spark-sub { font-family: var(--mono); font-size: 10.5px; color: var(--mut); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Panels, Toolbars, Tables */
+  .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 3px; margin-bottom: 18px; overflow: hidden; }
+  .panel-head {
+    padding: 9px 15px; border-bottom: 1px solid var(--rule);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .panel-title { font-size: 13px; font-weight: 700; color: var(--ink); display: flex; align-items: center; gap: 8px; }
+  .panel-meta { font-family: var(--mono); font-size: 11px; color: var(--mut); }
+  .panel-body { padding: 14px 16px; }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 14px; background-color: var(--paper); background-image: var(--dither-stone-xs); border-bottom: 1px solid var(--rule);
+  }
+  .toolbar-left, .toolbar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+  .filter-pills { display: inline-flex; border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; background: var(--surface); }
+  .fpill {
+    border: none; background: transparent; padding: 5px 10px;
+    font-size: 12px; font-weight: 600; color: var(--ink-2); cursor: pointer;
+    font-family: var(--sans); border-right: 1px solid var(--rule-2);
+  }
+  .fpill:last-child { border-right: none; }
+  .fpill:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); color: var(--ink); }
+  .fpill.active {
+    background-color: var(--paper); background-image: var(--dither-stone-sel);
+    color: var(--ink); font-weight: 700; box-shadow: inset 0 -2px 0 var(--ink);
+  }
+  .fpill .n { font-family: var(--mono); font-size: 10.5px; opacity: 0.78; margin-left: 4px; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left; padding: 8px 14px;
+    font-family: var(--mono); font-size: 10px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.06em; color: var(--mut);
+    border-bottom: 1px solid var(--rule); white-space: nowrap;
+  }
+  td { padding: 9px 14px; border-bottom: 1px solid var(--rule-2); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr.clickable:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  tbody tr.child-row td { background: rgba(246, 244, 238, 0.55); padding-top: 7px; padding-bottom: 7px; }
+  tbody tr.child-row:hover td { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+
+  .overview-split { display: grid; grid-template-columns: 1.55fr 1fr; gap: 18px; align-items: start; }
+
+  /* Live Run Banner Card */
+  .live-strip { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .live-card {
+    background: var(--surface); border: 1px solid rgba(27,79,216,0.38); border-radius: 3px;
+    padding: 12px 14px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .live-card:hover { border-color: var(--ink); }
+  .live-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .live-prog {
+    font-family: var(--mono); font-size: 11.5px; color: var(--ink-2);
+    background-color: var(--paper); background-image: var(--dither-accent);
+    border: 1px solid rgba(27,79,216,0.22); border-radius: 2px; padding: 5px 8px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .live-children { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* Session Detail 2-Pane */
+  .session-layout { display: grid; grid-template-columns: 1fr 296px; flex: 1; min-height: 0; overflow: hidden; }
+  .session-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--rule); }
+  .session-banner {
+    padding: 11px 20px; border-bottom: 1px solid var(--rule);
+    background: var(--surface); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .session-scroll { flex: 1; overflow-y: auto; padding: 18px 22px 24px; }
+
+  /* Swarm Gantt Timeline */
+  .gantt-box {
+    background: var(--surface); border: 1px solid var(--rule); border-radius: 3px;
+    margin-bottom: 18px; overflow: hidden; max-width: 860px;
+  }
+  .gantt-body { padding: 10px 14px; }
+  .gantt-axis {
+    display: grid; grid-template-columns: 195px 1fr 64px; gap: 10px;
+    padding-bottom: 5px; margin-bottom: 4px; border-bottom: 1px solid var(--rule-2);
+    font-family: var(--mono); font-size: 10px; color: var(--mut);
+  }
+  .axis-ticks { display: flex; justify-content: space-between; }
+  .g-row {
+    display: grid; grid-template-columns: 195px 1fr 64px; gap: 10px;
+    align-items: center; padding: 5px 4px; border-bottom: 1px solid var(--rule-2);
+    cursor: pointer; border-radius: 2px;
+  }
+  .g-row:last-child { border-bottom: none; }
+  .g-row:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .g-row.current { background-color: var(--paper); background-image: var(--dither-stone-sel); }
+  .g-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .g-sub { font-family: var(--mono); font-size: 10px; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .g-track {
+    position: relative; height: 20px;
+    background: repeating-linear-gradient(90deg, transparent, transparent calc(25% - 1px), #e8e4da calc(25% - 1px), #e8e4da 25%);
+  }
+  .g-bar {
+    position: absolute; top: 2px; height: 16px; border-radius: 2px;
+    display: flex; align-items: center; padding: 0 5px;
+    font-family: var(--mono); font-size: 10px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; min-width: 10px;
+  }
+  .g-bar.parent { background-color: var(--ink); background-image: var(--dither-ink-dense); color: var(--paper); }
+  .g-bar.run { background-color: var(--paper); background-image: var(--dither-accent); color: var(--accent); border: 1px solid rgba(27,79,216,0.45); }
+  .g-bar.ok { background-color: var(--paper); background-image: var(--dither-ok); color: var(--ok); border: 1px solid rgba(21,122,60,0.45); }
+  .g-bar.bad { background-color: var(--paper); background-image: var(--dither-bad); color: var(--bad); border: 1px solid rgba(180,35,24,0.45); }
+  .g-dur { font-family: var(--mono); font-size: 11px; color: var(--ink-2); text-align: right; }
+
+  /* Conversation Turns */
+  .turns { display: flex; flex-direction: column; gap: 12px; max-width: 860px; }
+  .turn { background: var(--surface); border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; }
+  .turn.user { border-left: 3px solid var(--accent); }
+  .turn.assistant { border-left: 3px solid var(--ink); }
+  .turn.error { border-left: 3px solid var(--bad); }
+  .turn.handoff { border-left: 3px solid var(--purp); }
+  .turn-head {
+    padding: 7px 13px; border-bottom: 1px solid var(--rule-2);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .turn-author { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; }
+  .turn-meta { font-family: var(--mono); font-size: 11px; color: var(--mut); display: flex; align-items: center; gap: 8px; }
+  .turn-body { padding: 12px 15px; font-size: 13.5px; line-height: 1.6; color: var(--ink); word-break: break-word; }
+  .turn-body p { margin: 0 0 9px; }
+  .turn-body p:last-child { margin-bottom: 0; }
+  .turn-body h3, .turn-body h4 { margin: 12px 0 6px; font-size: 13.5px; font-weight: 700; }
+  .turn-body ul { margin: 6px 0 9px; padding-left: 18px; }
+  .turn-body li { margin-bottom: 3px; }
+  .turn-body pre {
+    background: var(--code-bg); color: var(--code-fg);
+    border-radius: 3px; padding: 10px 12px; font-size: 11.5px; line-height: 1.55;
+    overflow-x: auto; margin: 8px 0; white-space: pre-wrap;
+  }
+  .turn-body code:not(pre code) {
+    background: var(--surface-2); border: 1px solid var(--rule-2);
+    border-radius: 2px; padding: 1px 4px; font-size: 12px; color: var(--ink);
+  }
+  .turn-foot {
+    padding: 6px 13px; border-top: 1px solid var(--rule-2);
+    background: var(--surface-2); font-family: var(--mono); font-size: 10.5px; color: var(--mut);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .page-callout {
+    margin-top: 10px; padding: 9px 12px;
+    background-color: var(--paper); background-image: var(--dither-teal);
+    border: 1px solid rgba(15,118,110,0.36); border-radius: 3px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+
+  /* Compact Progress Cluster */
+  .progress-cluster {
+    margin-left: 12px; padding-left: 14px; border-left: 2px dashed var(--rule);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .prog-item {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    font-family: var(--mono); font-size: 11.5px; color: var(--ink-2);
+    padding: 4px 10px; border-radius: 2px;
+    background-color: var(--surface); background-image: var(--dither-stone-xs);
+    border: 1px solid var(--rule-2);
+  }
+  .prog-time { font-size: 10px; color: var(--mut); flex-shrink: 0; }
+
+  /* Sticky Composer */
+  .composer {
+    border-top: 1px solid var(--rule); background: var(--rail);
+    padding: 11px 20px; flex-shrink: 0;
+  }
+  .composer-box {
+    background: var(--surface); border: 1px solid var(--rule); border-radius: 3px;
+    display: flex; flex-direction: column; max-width: 860px;
+  }
+  .composer-box:focus-within { border-color: var(--ink); }
+  .composer-box textarea {
+    border: none; resize: none; min-height: 44px; max-height: 140px;
+    font-family: var(--sans); font-size: 13.5px; padding: 9px 12px 4px;
+    background: transparent;
+  }
+  .composer-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 6px 10px; border-top: 1px solid var(--rule-2);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+  }
+  .composer-left { display: flex; align-items: center; gap: 8px; }
+  .composer-left select { padding: 3px 7px; font-size: 11.5px; }
+
+  /* Right Inspector Rail */
+  .inspector {
+    background: var(--paper); overflow-y: auto; padding: 14px 15px 28px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .insp-card { background: var(--surface); border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; }
+  .insp-head {
+    padding: 7px 11px; border-bottom: 1px solid var(--rule);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .insp-body { padding: 9px 11px; }
+  .kv-row { display: flex; justify-content: space-between; padding: 4.5px 0; border-bottom: 1px solid var(--rule-2); font-size: 12px; gap: 10px; }
+  .kv-row:last-child { border-bottom: none; }
+  .kv-k { font-family: var(--mono); font-size: 10.5px; color: var(--mut); flex-shrink: 0; }
+  .kv-v { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--ink); text-align: right; word-break: break-all; }
+
+  /* Master-Detail Split (Agents / Skills / Memories / Pages) */
+  .md-split { display: grid; grid-template-columns: 300px 1fr; flex: 1; min-height: 0; overflow: hidden; }
+  .md-list {
+    border-right: 1px solid var(--rule); background: var(--paper);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .md-list-top {
+    padding: 10px 12px; border-bottom: 1px solid var(--rule);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .md-list-items { flex: 1; overflow-y: auto; padding: 8px; }
+  .md-item {
+    padding: 9px 11px; border: 1px solid var(--rule-2); border-radius: 3px;
+    cursor: pointer; margin-bottom: 4px; background: var(--surface);
+  }
+  .md-item:hover { border-color: var(--ink-2); background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .md-item.active {
+    background-color: var(--surface); background-image: var(--dither-stone-sel);
+    border-color: var(--ink);
+  }
+  .md-item-title { font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .md-item-desc { font-size: 12px; color: var(--ink-2); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .md-item-meta { font-family: var(--mono); font-size: 10.5px; color: var(--mut); margin-top: 5px; display: flex; gap: 6px; flex-wrap: wrap; }
+
+  .md-detail { flex: 1; overflow-y: auto; padding: 20px 24px 36px; background: var(--paper); }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+  .field label { font-family: var(--mono); font-size: 10.5px; font-weight: 600; color: var(--mut); text-transform: uppercase; letter-spacing: 0.05em; }
+  .field input, .field select, .field textarea { width: 100%; }
+  .code-editor {
+    width: 100%; min-height: 280px; padding: 13px 15px;
+    background: var(--code-bg); color: var(--code-fg);
+    border: 1px solid var(--ink); border-radius: 3px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.65;
+    resize: vertical;
+  }
+  .chip-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 2px; border: 1px solid var(--rule);
+    background: var(--surface); font-family: var(--mono); font-size: 11px; color: var(--ink-2); cursor: pointer;
+    user-select: none;
+  }
+  .chip.on {
+    background-color: var(--paper); background-image: var(--dither-accent);
+    border-color: rgba(27,79,216,0.48); color: var(--accent); font-weight: 700;
+  }
+
+  /* Page Preview Frame */
+  .page-frame-wrap {
+    border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; background: #fff;
+    height: calc(100vh - 210px); min-height: 420px;
+  }
+  .page-frame-wrap iframe { width: 100%; height: 100%; border: 0; display: block; }
+
+  /* Tabs */
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--rule); margin-bottom: 16px; }
+  .tab {
+    padding: 7px 13px; font-size: 12.5px; font-weight: 600; color: var(--mut);
+    cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; border-radius: 3px 3px 0 0;
+  }
+  .tab:hover { color: var(--ink); background-image: var(--dither-stone-xs); }
+  .tab.active { color: var(--ink); border-bottom-color: var(--ink); background-color: var(--surface); background-image: var(--dither-stone-xs); }
+
+  /* Modal & Command Palette */
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(16,38,58,0.45);
+    display: none; align-items: center; justify-content: center; z-index: 90; padding: 20px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 540px; background: var(--surface);
+    border: 1px solid var(--ink); border-radius: 3px; overflow: hidden;
+  }
+  .modal-head {
+    padding: 11px 16px; background-color: var(--paper); background-image: var(--dither-stone-xs);
+    border-bottom: 1px solid var(--rule);
+    display: flex; justify-content: space-between; align-items: center; font-weight: 700;
+  }
+  .modal-body { padding: 16px; }
+  .modal-foot {
+    padding: 10px 16px; background: var(--surface-2); border-top: 1px solid var(--rule);
+    display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .cmdk-list { max-height: 320px; overflow-y: auto; border-top: 1px solid var(--rule); }
+  .cmdk-item {
+    padding: 9px 14px; border-bottom: 1px solid var(--rule-2); cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .cmdk-item:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+
+  /* Error Banner & Empty State */
+  .err-banner {
+    display: none; margin: 12px 24px 0; padding: 9px 14px;
+    background-color: var(--surface); background-image: var(--dither-bad);
+    border: 1px solid rgba(180,35,24,0.36); border-radius: 3px;
+    color: var(--bad); font-family: var(--mono); font-size: 12px;
+  }
+  .err-banner.show { display: block; }
+  .empty-box {
+    background: var(--surface); border: 1px dashed var(--rule); border-radius: 3px;
+    padding: 28px 20px; text-align: center; color: var(--mut);
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 18px; right: 20px; z-index: 130;
+    background-color: var(--ink); background-image: var(--dither-ink-dense); color: var(--paper);
+    padding: 8px 14px; border-radius: 3px; font-family: var(--mono); font-size: 11.5px;
+    opacity: 0; transform: translateY(8px); transition: all 0.16s ease; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 1080px) {
+    .sidebar { width: 200px; min-width: 200px; }
+    .spark-grid-4 { grid-template-columns: repeat(2, 1fr); }
+    .overview-split, .live-strip, .session-layout, .md-split { grid-template-columns: 1fr; }
+    .inspector { border-top: 1px solid var(--rule); }
+  }
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <!-- LEFT SIDEBAR -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" onclick="nav('overview')">
+        <svg viewBox="0 0 22 18" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <path fill="#10263A" d="M9 0h2v2H9zM11 2h2v2h-2zM9 4h2v2H9zM8 6h6v1H8zM7 7h8v1H7zM4 8h13v1h2v1h-2v2h-2v2H7v-2H5v-1H2v-2h2zM3 9v1h1V9zM17 9v1h1V9zM6 15h10v2H6z"/>
+          <rect x="9" y="10" width="4" height="2" fill="#f6f4ee"/>
+        </svg>
+        <span>DJINN</span>
+      </div>
+      <span class="host-tag" id="host-tag">alakir</span>
+    </div>
+
+    <div class="nav">
+      <div class="nav-sec">Control Plane</div>
+      <div class="nav-item active" data-view="overview" onclick="nav('overview')">
+        <span class="nav-left"><span class="nav-ico">◈</span><span class="nav-name">Overview</span></span>
+        <span class="nav-meta" id="sb-live-pill">idle</span>
+      </div>
+      <div class="nav-item" data-view="sessions" onclick="nav('sessions')">
+        <span class="nav-left"><span class="nav-ico">▤</span><span class="nav-name">Sessions</span></span>
+        <span class="nav-meta" id="sb-sessions-cnt">0</span>
+      </div>
+      <div class="nav-item" data-view="pages" onclick="nav('pages')">
+        <span class="nav-left"><span class="nav-ico">◫</span><span class="nav-name">Pages</span></span>
+        <span class="nav-meta" id="sb-pages-cnt">0</span>
+      </div>
+
+      <div class="nav-sec">Catalog <span class="mono" style="font-weight:400;opacity:.75">mini-neon</span></div>
+      <div class="nav-item" data-view="agents" onclick="nav('agents')">
+        <span class="nav-left"><span class="nav-ico">@</span><span class="nav-name">Agents</span></span>
+        <span class="nav-meta" id="sb-agents-cnt">0</span>
+      </div>
+      <div class="nav-item" data-view="skills" onclick="nav('skills')">
+        <span class="nav-left"><span class="nav-ico">⚡</span><span class="nav-name">Skills</span></span>
+        <span class="nav-meta" id="sb-skills-cnt">0</span>
+      </div>
+      <div class="nav-item" data-view="memories" onclick="nav('memories')">
+        <span class="nav-left"><span class="nav-ico">≡</span><span class="nav-name">Memories</span></span>
+        <span class="nav-meta" id="sb-memories-cnt">0</span>
+      </div>
+
+      <div class="nav-sec" style="margin-top:8px">Recent Threads</div>
+      <div id="sb-threads"></div>
+    </div>
+
+    <div class="sidebar-foot">
+      <span style="display:flex;align-items:center;gap:6px"><span class="dot dot-ok" id="sync-dot"></span><span id="sync-lbl">synced</span></span>
+      <form method="POST" action="/logout" style="margin:0"><button type="submit" class="foot-link">sign out</button></form>
+    </div>
+  </aside>
+
+  <!-- MAIN COLUMN -->
+  <div class="main">
+    <header class="topbar">
+      <div class="crumb" id="topbar-crumb"></div>
+      <div class="top-actions">
+        <button class="btn btn-sm" onclick="refreshAll(true)" title="Refresh">↻</button>
+        <button class="kbd-btn" onclick="openCmdK()">
+          <span>Jump to session, agent…</span>
+          <span class="kbd">⌘K</span>
+        </button>
+        <button class="btn btn-ink" onclick="openNewSessionModal()">+ New Session</button>
+      </div>
+    </header>
+
+    <div class="err-banner" id="err-banner"></div>
+    <div class="content" id="app-content"></div>
+  </div>
+</div>
+
+<!-- NEW SESSION MODAL -->
+<div class="modal-bg" id="new-session-modal" onclick="if(event.target===this)closeModal('new-session-modal')">
+  <div class="modal">
+    <div class="modal-head">
+      <span>Start New Session</span>
+      <button class="btn btn-xs" onclick="closeModal('new-session-modal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid" style="margin-bottom:8px">
+        <div class="field" style="margin:0">
+          <label>Agent Persona</label>
+          <select id="ns-agent"></select>
+        </div>
+        <div class="field" style="margin:0">
+          <label>Session ID (optional)</label>
+          <input type="text" id="ns-label" placeholder="auto web:<uuid>" />
+        </div>
+      </div>
+      <div class="field" style="margin:0">
+        <label>Initial Prompt</label>
+        <textarea id="ns-prompt" rows="4" placeholder="What should Djinn research, build, or investigate?" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')createNewSession()"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal('new-session-modal')">Cancel</button>
+      <button class="btn btn-ink" id="ns-submit" onclick="createNewSession()">Launch Run →</button>
+    </div>
+  </div>
+</div>
+
+<!-- PUBLISH PAGE MODAL -->
+<div class="modal-bg" id="new-page-modal" onclick="if(event.target===this)closeModal('new-page-modal')">
+  <div class="modal" style="max-width:620px">
+    <div class="modal-head">
+      <span>Publish HTML Page (S3 CAS)</span>
+      <button class="btn btn-xs" onclick="closeModal('new-page-modal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid" style="margin-bottom:8px">
+        <div class="field" style="margin:0">
+          <label>Slug</label>
+          <input type="text" id="np-slug" placeholder="e.g. weekly-report" />
+        </div>
+        <div class="field" style="margin:0">
+          <label>Title</label>
+          <input type="text" id="np-title" placeholder="Human-readable title" />
+        </div>
+      </div>
+      <div class="field" style="margin:0">
+        <label>HTML Document</label>
+        <textarea id="np-html" class="code-editor" style="min-height:200px" placeholder="<!doctype html>..."></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal('new-page-modal')">Cancel</button>
+      <button class="btn btn-ink" onclick="publishNewPage()">Publish Page →</button>
+    </div>
+  </div>
+</div>
+
+<!-- COMMAND PALETTE MODAL -->
+<div class="modal-bg" id="cmdk-modal" onclick="if(event.target===this)closeModal('cmdk-modal')">
+  <div class="modal" style="max-width:560px">
+    <div style="padding:10px 14px;background:var(--paper)">
+      <input type="text" id="cmdk-input" placeholder="Search sessions, agents, skills, memories, pages…" style="width:100%;font-size:13px;padding:8px 10px" oninput="renderCmdK()" />
+    </div>
+    <div class="cmdk-list" id="cmdk-list"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ─── LIVE DATA STORE ───────────────────────────────────────────────────────────
+const DATA = {
+  sessions: [],
+  sessionCache: {},      // id -> SessionSnapshot
+  agents: [],
+  skills: [],
+  memories: [],
+  pages: [],
+  pageHtmlCache: {},     // slug -> raw HTML string
+  loaded: false
+};
+
+const STATE = {
+  view: 'overview',      // overview | sessions | session | agents | skills | memories | pages
+  sessionId: null,
+  sessionFilter: 'all',  // all | running | idle | slack | web
+  sessionSearch: '',
+  selectedAgent: null,
+  agentDraft: null,
+  agentPreview: false,
+  selectedSkill: null,
+  skillDraft: null,
+  selectedMemKey: null,  // `${scope}\0${key}`
+  memDraft: null,
+  memoryScopeFilter: 'all',
+  memoryTab: 'editor',   // editor | compiled
+  selectedPage: null,
+  pageViewMode: 'preview', // preview | source
+  showRawJson: false
+};
+
+// ─── API HELPERS ───────────────────────────────────────────────────────────────
+async function apiFetch(path, opts) {
+  const res = await fetch(path, Object.assign({
+    headers: { 'Accept': 'application/json' },
+    credentials: 'same-origin'
+  }, opts || {}));
+  if (res.status === 401) {
+    window.location.href = '/login';
+    throw new Error('unauthorized');
+  }
+  if (!res.ok) {
+    const txt = await res.text().catch(() => res.statusText);
+    throw new Error(`${res.status}: ${txt}`);
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return res.json();
+  return res.text();
+}
+
+async function apiPostJson(path, body) {
+  return apiFetch(path, {
+    method: 'POST',
+    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+}
+
+function setError(msg) {
+  const el = document.getElementById('err-banner');
+  if (!msg) { el.classList.remove('show'); el.textContent = ''; return; }
+  el.textContent = msg;
+  el.classList.add('show');
+}
+
+function setSyncState(ok, label) {
+  const dot = document.getElementById('sync-dot');
+  const lbl = document.getElementById('sync-lbl');
+  if (dot) dot.className = 'dot ' + (ok ? 'dot-ok' : 'dot-bad');
+  if (lbl) lbl.textContent = label || (ok ? 'synced' : 'error');
+}
+
+async function loadCatalogAndIndex() {
+  const [sessions, agents, skills, memories, pages] = await Promise.all([
+    apiFetch('/api/sessions'),
+    apiFetch('/api/agents'),
+    apiFetch('/api/skills'),
+    apiFetch('/api/memories'),
+    apiFetch('/api/pages')
+  ]);
+  DATA.sessions = Array.isArray(sessions) ? sessions : [];
+  DATA.agents = Array.isArray(agents) ? agents : [];
+  DATA.skills = Array.isArray(skills) ? skills : [];
+  DATA.memories = Array.isArray(memories) ? memories : [];
+  DATA.pages = Array.isArray(pages) ? pages : [];
+  DATA.loaded = true;
+}
+
+async function loadSessionSnapshot(id) {
+  if (!id) return null;
+  const snap = await apiFetch('/api/sessions/' + encodeURIComponent(id));
+  DATA.sessionCache[id] = snap;
+  // Also prefetch children (and parent if child) for timeline + inspector
+  const extras = [];
+  if (snap.parent_session_id && !DATA.sessionCache[snap.parent_session_id]) {
+    extras.push(snap.parent_session_id);
+  }
+  for (const cid of (snap.children || [])) {
+    extras.push(cid);
+  }
+  if (extras.length) {
+    await Promise.all(extras.map(eid =>
+      apiFetch('/api/sessions/' + encodeURIComponent(eid))
+        .then(s => { DATA.sessionCache[eid] = s; })
+        .catch(() => {})
+    ));
+  }
+  return snap;
+}
+
+async function loadPageSource(slug) {
+  if (!slug) return '';
+  if (DATA.pageHtmlCache[slug] !== undefined) return DATA.pageHtmlCache[slug];
+  const html = await apiFetch('/pages/' + encodeURIComponent(slug), { headers: { 'Accept': 'text/html' } });
+  DATA.pageHtmlCache[slug] = typeof html === 'string' ? html : '';
+  return DATA.pageHtmlCache[slug];
+}
+
+async function refreshAll(manual) {
+  try {
+    setError('');
+    await loadCatalogAndIndex();
+    if (STATE.view === 'session' && STATE.sessionId) {
+      await loadSessionSnapshot(STATE.sessionId);
+    }
+    if (STATE.view === 'pages' && STATE.selectedPage && STATE.pageViewMode === 'source') {
+      await loadPageSource(STATE.selectedPage);
+    }
+    setSyncState(true, 'synced');
+    render();
+    if (manual) toast('Refreshed');
+  } catch (e) {
+    if (e.message !== 'unauthorized') {
+      setSyncState(false, 'offline');
+      setError('Sync failed: ' + e.message);
+    }
+  }
+}
+
+// ─── FORMATTERS & MARKDOWN ─────────────────────────────────────────────────────
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtCost(micro) {
+  const n = micro || 0;
+  return '$' + (n / 1_000_000).toFixed(4);
+}
+function fmtCostShort(micro) {
+  const n = (micro || 0) / 1_000_000;
+  return n >= 1 ? '$' + n.toFixed(2) : '$' + n.toFixed(3);
+}
+function relTime(ms) {
+  if (!ms) return '—';
+  const diff = Math.max(0, Date.now() - ms);
+  const sec = Math.floor(diff / 1000);
+  if (sec < 10) return 'just now';
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+function clockTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+function sessionTitle(s) {
+  if (!s) return '';
+  const prev = (s.last_preview || '').trim();
+  if (prev) return prev;
+  return s.id;
+}
+function sessionSource(s) {
+  if (s.parent_session_id) return 'subagent';
+  if (s.channel === 'web' || (s.id || '').startsWith('web:')) return 'web';
+  return 'slack';
+}
+function findSummary(id) { return DATA.sessions.find(s => s.id === id); }
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function copyText(txt, label) {
+  navigator.clipboard?.writeText(txt).catch(() => {});
+  toast(`Copied ${label || txt}`);
+}
+
+// Safe lightweight Markdown -> HTML (escapes all HTML first)
+function renderMarkdown(raw) {
+  const text = String(raw || '');
+  // Split fenced code blocks first
+  const parts = text.split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
+  let out = '';
+  for (let i = 0; i < parts.length; i += 3) {
+    out += renderMdTextBlock(parts[i]);
+    if (i + 2 < parts.length) {
+      out += `<pre><code>${esc(parts[i + 2].replace(/\n$/, ''))}</code></pre>`;
+    }
+  }
+  return out;
+}
+function renderInlineMd(line) {
+  let s = esc(line);
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/pages\/[^\s)]+)\)/g, (m, lbl, url) => {
+    if (url.startsWith('/pages/')) {
+      const slug = decodeURIComponent(url.slice('/pages/'.length));
+      return `<a href="${esc(url)}" onclick="event.preventDefault();nav('pages','${esc(slug)}')">${lbl}</a>`;
+    }
+    return `<a href="${url}" target="_blank" rel="noopener">${lbl}</a>`;
+  });
+  return s;
+}
+function renderMdTextBlock(block) {
+  const lines = block.split('\n');
+  let html = '';
+  let inList = false;
+  let para = [];
+  const flushPara = () => {
+    if (para.length) {
+      html += '<p>' + para.map(renderInlineMd).join('<br>') + '</p>';
+      para = [];
+    }
+  };
+  const flushList = () => {
+    if (inList) { html += '</ul>'; inList = false; }
+  };
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) { flushPara(); flushList(); continue; }
+    const hm = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (hm) {
+      flushPara(); flushList();
+      html += `<h4>${renderInlineMd(hm[2])}</h4>`;
+      continue;
+    }
+    const lm = trimmed.match(/^[-*•]\s+(.*)$/);
+    if (lm) {
+      flushPara();
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${renderInlineMd(lm[1])}</li>`;
+      continue;
+    }
+    flushList();
+    para.push(line);
+  }
+  flushPara();
+  flushList();
+  return html;
+}
+
+function extractPageSlugs(text) {
+  const slugs = new Set();
+  const re = /\/pages\/([a-zA-Z0-9._~%-]+)/g;
+  let m;
+  while ((m = re.exec(text || '')) !== null) {
+    const slug = decodeURIComponent(m[1]).replace(/[.,;:!?)]+$/, '');
+    if (slug) slugs.add(slug);
+  }
+  return [...slugs];
+}
+
+// 1:1 Retina Bayer 4x4 dithered sparkline
+const BAYER4 = [
+  [ 0,  8,  2, 10],
+  [12,  4, 14,  6],
+  [ 3, 11,  1,  9],
+  [15,  7, 13,  5]
+];
+function drawSpark(canvas, vals, colorRgb) {
+  if (!canvas) return;
+  const series = vals && vals.length >= 2 ? vals : [0, 0];
+  const dpr = Math.max(1, Math.round(window.devicePixelRatio || 1));
+  const w = Math.max(80, Math.round(canvas.clientWidth || 180));
+  const h = Math.max(24, Math.round(canvas.clientHeight || 28));
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const max = Math.max(...series, 1);
+  const min = Math.min(...series, 0);
+  const span = Math.max(max - min, 0.001);
+  const [r, g, b] = colorRgb || [16, 38, 58];
+  const pts = series.map((v, i) => ({
+    x: (i / Math.max(series.length - 1, 1)) * (w - 2) + 1,
+    y: h - 3 - ((v - min) / span) * (h - 7)
+  }));
+  for (let x = 1; x < w - 1; x++) {
+    const t = (x - 1) / (w - 2) * (pts.length - 1);
+    const i0 = Math.floor(t), i1 = Math.min(pts.length - 1, i0 + 1);
+    const frac = t - i0;
+    const py = pts[i0].y * (1 - frac) + pts[i1].y * frac;
+    for (let y = Math.ceil(py); y < h - 1; y++) {
+      const ratio = 1 - (y - py) / Math.max(h - py, 1);
+      const level = 0.14 + ratio * 0.34;
+      if (level * 16 > BAYER4[y & 3][x & 3]) {
+        ctx.fillStyle = `rgba(${r},${g},${b},0.48)`;
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+  }
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.strokeStyle = `rgb(${r},${g},${b})`;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+// ─── ROUTING ───────────────────────────────────────────────────────────────────
+function routePath(view, id) {
+  if (view === 'overview') return '/';
+  if (view === 'sessions') return '/sessions';
+  if (view === 'session' && id) return '/sessions/' + encodeURIComponent(id);
+  if (view === 'agents') return '/agents';
+  if (view === 'skills') return '/skills';
+  if (view === 'memories') return '/memories';
+  if (view === 'pages') return '/pages';
+  return '/';
+}
+
+function parseLocation() {
+  const path = window.location.pathname || '/';
+  if (path === '/' || path === '') { STATE.view = 'overview'; return; }
+  if (path === '/sessions') { STATE.view = 'sessions'; return; }
+  if (path.startsWith('/sessions/')) {
+    STATE.view = 'session';
+    STATE.sessionId = decodeURIComponent(path.slice('/sessions/'.length));
+    return;
+  }
+  if (path === '/agents') { STATE.view = 'agents'; return; }
+  if (path === '/skills') { STATE.view = 'skills'; return; }
+  if (path === '/memories') { STATE.view = 'memories'; return; }
+  if (path === '/pages') { STATE.view = 'pages'; return; }
+  STATE.view = 'overview';
+}
+
+async function nav(view, id, skipPush) {
+  STATE.view = view;
+  if (view === 'session' && id) STATE.sessionId = id;
+  if (view === 'pages' && id) { STATE.selectedPage = id; STATE.pageViewMode = 'preview'; }
+  if (view === 'agents' && id) { STATE.selectedAgent = id; STATE.agentDraft = null; }
+  if (view === 'skills' && id) { STATE.selectedSkill = id; STATE.skillDraft = null; }
+  STATE.showRawJson = false;
+  if (!skipPush) {
+    const target = routePath(view, id);
+    if (window.location.pathname !== target) history.pushState({}, '', target);
+  }
+  render();
+  if (view === 'session' && STATE.sessionId) {
+    try {
+      await loadSessionSnapshot(STATE.sessionId);
+      render();
+    } catch (e) { setError('Failed to load session: ' + e.message); }
+  }
+}
+
+window.addEventListener('popstate', () => {
+  parseLocation();
+  nav(STATE.view, STATE.sessionId, true);
+});
+
+// ─── SHELL RENDER ──────────────────────────────────────────────────────────────
+function renderSidebar() {
+  document.getElementById('host-tag').textContent = window.location.hostname || 'djinn';
+  const liveCount = DATA.sessions.filter(s => s.status === 'running').length;
+  const livePill = document.getElementById('sb-live-pill');
+  livePill.textContent = liveCount ? `${liveCount} live` : 'idle';
+  livePill.className = liveCount ? 'nav-meta live' : 'nav-meta';
+
+  const roots = DATA.sessions.filter(s => !s.parent_session_id);
+  document.getElementById('sb-sessions-cnt').textContent = roots.length;
+  document.getElementById('sb-pages-cnt').textContent = DATA.pages.length;
+  document.getElementById('sb-agents-cnt').textContent = DATA.agents.length;
+  document.getElementById('sb-skills-cnt').textContent = DATA.skills.length;
+  document.getElementById('sb-memories-cnt').textContent = DATA.memories.length;
+
+  document.querySelectorAll('.nav-item').forEach(el => {
+    const v = el.dataset.view;
+    el.classList.toggle('active', STATE.view === v || (STATE.view === 'session' && v === 'sessions'));
+  });
+
+  document.getElementById('sb-threads').innerHTML = roots.slice(0, 12).map(s => {
+    const active = STATE.view === 'session' && (STATE.sessionId === s.id || (s.children || []).includes(STATE.sessionId));
+    const dotCls = s.status === 'running' ? 'dot-run' : 'dot-ok';
+    const subTag = (s.children && s.children.length) ? ` · +${s.children.length} sub` : '';
+    return `<div class="nav-thread ${active ? 'active' : ''}" onclick="nav('session','${esc(s.id)}')">
+      <div class="nav-thread-top">
+        <span class="nav-thread-title"><span class="dot ${dotCls}"></span><span>${esc(sessionTitle(s))}</span></span>
+      </div>
+      <div class="nav-thread-sub">@${esc(s.agent_name || 'lead')} · ${esc(s.channel || 'web')}${subTag} · ${esc(relTime(s.updated_at_ms))}</div>
+    </div>`;
+  }).join('') || `<div class="mut" style="padding:8px 9px;font-size:11.5px">No sessions yet.</div>`;
+}
+
+function renderCrumb() {
+  const el = document.getElementById('topbar-crumb');
+  if (STATE.view === 'overview') {
+    el.innerHTML = `<span>Overview</span> <span class="sub">· fleet pulse</span>`;
+  } else if (STATE.view === 'sessions') {
+    el.innerHTML = `<span>Sessions</span> <span class="sub">· Slack threads, web runs &amp; sub-agent trees</span>`;
+  } else if (STATE.view === 'session') {
+    const snap = DATA.sessionCache[STATE.sessionId];
+    const parentId = snap && snap.parent_session_id;
+    const parentCrumb = parentId
+      ? `<span class="sep">/</span><a onclick="nav('session','${esc(parentId)}')">${esc(parentId)}</a>`
+      : '';
+    el.innerHTML = `<a onclick="nav('sessions')">Sessions</a>${parentCrumb}<span class="sep">/</span><span>${esc(STATE.sessionId || '')}</span>`;
+  } else if (STATE.view === 'agents') {
+    el.innerHTML = `<span>Agents</span> <span class="sub">· personas, models &amp; SOUL.md</span>`;
+  } else if (STATE.view === 'skills') {
+    el.innerHTML = `<span>Skills</span> <span class="sub">· .claude/skills/&lt;name&gt;/SKILL.md</span>`;
+  } else if (STATE.view === 'memories') {
+    el.innerHTML = `<span>Memories</span> <span class="sub">· shared CLAUDE.md knowledge</span>`;
+  } else if (STATE.view === 'pages') {
+    el.innerHTML = `<span>Pages</span> <span class="sub">· immutable S3 CAS HTML artifacts</span>`;
+  }
+}
+
+function render() {
+  renderSidebar();
+  renderCrumb();
+  const c = document.getElementById('app-content');
+  const isFlush = ['session', 'agents', 'skills', 'memories', 'pages'].includes(STATE.view);
+  c.className = isFlush ? 'content flush' : 'content';
+
+  if (!DATA.loaded) {
+    c.innerHTML = `<div class="empty-box" style="margin:24px">Loading Djinn control plane…</div>`;
+    return;
+  }
+
+  if (STATE.view === 'overview') renderOverview(c);
+  else if (STATE.view === 'sessions') renderSessionsList(c);
+  else if (STATE.view === 'session') renderSessionDetail(c);
+  else if (STATE.view === 'agents') renderAgentsView(c);
+  else if (STATE.view === 'skills') renderSkillsView(c);
+  else if (STATE.view === 'memories') renderMemoriesView(c);
+  else if (STATE.view === 'pages') renderPagesView(c);
+}
+
+// ─── VIEW 1: OVERVIEW ──────────────────────────────────────────────────────────
+function renderOverview(c) {
+  const allLive = DATA.sessions.filter(s => s.status === 'running');
+  const liveRoots = allLive.filter(s => !s.parent_session_id);
+  const roots = DATA.sessions.filter(s => !s.parent_session_id);
+  const subagents = DATA.sessions.filter(s => !!s.parent_session_id);
+  const totalCost = DATA.sessions.reduce((a, s) => a + (s.total_cost_micro_usd || 0), 0);
+  const totalTurns = DATA.sessions.reduce((a, s) => a + (s.turn_count || 0), 0);
+  const totalQueued = DATA.sessions.reduce((a, s) => a + (s.queued_count || 0), 0);
+
+  // Build lightweight sparkline arrays from recent sessions (oldest -> newest)
+  const ordered = [...DATA.sessions].reverse().slice(-12);
+  const turnSeries = ordered.map(s => s.turn_count || 0);
+  const costSeries = ordered.map(s => (s.total_cost_micro_usd || 0) / 1000);
+  const subSeries = ordered.map(s => (s.children || []).length);
+  const runSeries = ordered.map(s => s.status === 'running' ? 2 : 1);
+
+  c.innerHTML = `
+    <div class="spark-grid-4">
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Active Runs</span><span class="spark-delta ${allLive.length?'run':'ok'}">${allLive.length ? allLive.length + ' running' : 'all idle'}</span></div>
+        <div class="spark-val">${allLive.length} <span class="mut" style="font-size:12px;font-weight:500">/ ${DATA.sessions.length} total</span></div>
+        <canvas class="stone-spark" id="sp-runs"></canvas>
+        <div class="spark-sub">${totalQueued} queued · ${roots.length} threads</div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Total Spend</span><span class="spark-delta ok">${totalTurns} turns</span></div>
+        <div class="spark-val">${fmtCostShort(totalCost)}</div>
+        <canvas class="stone-spark" id="sp-cost"></canvas>
+        <div class="spark-sub">${totalTurns ? fmtCost(Math.round(totalCost / totalTurns)) + ' avg / turn' : 'no turns billed yet'}</div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Sub-agents</span><span class="spark-delta">${DATA.agents.length} roles</span></div>
+        <div class="spark-val">${subagents.length}</div>
+        <canvas class="stone-spark" id="sp-sub"></canvas>
+        <div class="spark-sub">${DATA.skills.length} skills · ${DATA.memories.length} memories</div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Published Pages</span><span class="spark-delta ok">S3 CAS</span></div>
+        <div class="spark-val">${DATA.pages.length}</div>
+        <canvas class="stone-spark" id="sp-pages"></canvas>
+        <div class="spark-sub">immutable HTML artifacts</div>
+      </div>
+    </div>
+
+    ${liveRoots.length ? `
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title"><span class="dot dot-run"></span> Live Execution (${allLive.length})</span>
+          <span class="panel-meta">auto-refreshing every 3s</span>
+        </div>
+        <div class="panel-body">
+          <div class="live-strip">
+            ${liveRoots.map(s => `
+              <div class="live-card" onclick="nav('session','${esc(s.id)}')">
+                <div class="live-card-top">
+                  <strong style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sessionTitle(s))}</strong>
+                  <span class="badge b-run">RUNNING</span>
+                </div>
+                <div class="live-prog">▸ ${esc(s.last_preview || 'Executing turn…')}</div>
+                <div class="live-children">
+                  <span class="badge b-mut">@${esc(s.agent_name || 'lead')}</span>
+                  <span class="badge b-type">${esc(s.channel || 'web')}</span>
+                  ${(s.children || []).map(cid => {
+                    const ch = findSummary(cid);
+                    return `<span class="badge b-purp">↳ @${esc((ch && ch.agent_name) || 'sub')} (${ch ? ch.status : '…'})</span>`;
+                  }).join('')}
+                  ${s.queued_count ? `<span class="badge b-warn">${s.queued_count} queued</span>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+    ` : ''}
+
+    <div class="overview-split">
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">Recent Sessions</span>
+          <a class="mono" style="font-size:11px;cursor:pointer" onclick="nav('sessions')">View all (${roots.length}) →</a>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Session</th><th>Agent</th><th>Sub-agents</th><th>Cost</th><th>Updated</th></tr></thead>
+            <tbody>
+              ${roots.slice(0, 10).map(s => `
+                <tr class="clickable" onclick="nav('session','${esc(s.id)}')">
+                  <td>
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <span class="dot ${s.status==='running'?'dot-run':'dot-ok'}"></span>
+                      <div style="min-width:0">
+                        <div style="font-weight:600;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sessionTitle(s))}</div>
+                        <div class="mono mut" style="font-size:11px">${esc(s.channel || 'web')} · ${esc(s.id)}</div>
+                      </div>
+                    </div>
+                  </td>
+                  <td><span class="badge b-mut">@${esc(s.agent_name || 'lead')}</span></td>
+                  <td class="num">${(s.children && s.children.length) ? `<span class="badge b-purp">${s.children.length} sub</span>` : '<span class="mut">—</span>'}</td>
+                  <td class="num">${fmtCost(s.total_cost_micro_usd)}</td>
+                  <td class="mono mut" style="font-size:11.5px">${esc(relTime(s.updated_at_ms))}</td>
+                </tr>
+              `).join('') || `<tr><td colspan="5" class="mut" style="text-align:center;padding:24px">No sessions yet. Mention @djinn in Slack or click "+ New Session".</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:18px">
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head">
+            <span class="panel-title">Published Pages</span>
+            <a class="mono" style="font-size:11px;cursor:pointer" onclick="nav('pages')">Gallery →</a>
+          </div>
+          <div>
+            ${DATA.pages.slice(0, 5).map(p => `
+              <div style="padding:10px 14px;border-bottom:1px solid var(--rule-2);cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px" onclick="nav('pages','${esc(p.slug)}')">
+                <div style="min-width:0">
+                  <div style="font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.title || p.slug)}</div>
+                  <div class="mono mut" style="font-size:10.5px">/pages/${esc(p.slug)} · ${esc(relTime(p.updated_at_ms))}</div>
+                </div>
+                <span class="badge b-teal">CAS</span>
+              </div>
+            `).join('') || `<div class="mut" style="padding:16px;font-size:12px">No published pages yet.</div>`}
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:0">
+          <div class="panel-head">
+            <span class="panel-title">Agent Roster</span>
+            <a class="mono" style="font-size:11px;cursor:pointer" onclick="nav('agents')">Manage →</a>
+          </div>
+          <div class="panel-body" style="padding:8px 12px">
+            ${DATA.agents.map(a => `
+              <div class="kv-row" style="cursor:pointer;align-items:center" onclick="nav('agents','${esc(a.name)}')">
+                <div style="min-width:0">
+                  <strong>@${esc(a.name)}</strong> ${a.name==='lead' ? '<span class="badge b-ok">default</span>' : ''}
+                  <div class="mut" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px">${esc(a.description || 'Custom agent')}</div>
+                </div>
+                <span class="badge b-mut">${esc((a.model || 'default').replace('claude-',''))}</span>
+              </div>
+            `).join('') || `<div class="mut" style="padding:10px 4px;font-size:12px">No dynamic agents yet. Create <code>lead</code> or specialist roles in Agents.</div>`}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  requestAnimationFrame(() => {
+    drawSpark(document.getElementById('sp-runs'), runSeries, [27, 79, 216]);
+    drawSpark(document.getElementById('sp-cost'), costSeries, [21, 122, 60]);
+    drawSpark(document.getElementById('sp-sub'),  subSeries,  [109, 62, 181]);
+    drawSpark(document.getElementById('sp-pages'), turnSeries, [15, 118, 110]);
+  });
+}
+
+// ─── VIEW 2: SESSIONS LIST ─────────────────────────────────────────────────────
+function renderSessionsList(c) {
+  const roots = DATA.sessions.filter(s => !s.parent_session_id);
+  const filtered = roots.filter(s => {
+    const src = sessionSource(s);
+    if (STATE.sessionFilter === 'running' && s.status !== 'running') return false;
+    if (STATE.sessionFilter === 'idle' && s.status !== 'idle') return false;
+    if (STATE.sessionFilter === 'slack' && src !== 'slack') return false;
+    if (STATE.sessionFilter === 'web' && src !== 'web') return false;
+    if (STATE.sessionSearch) {
+      const q = STATE.sessionSearch.toLowerCase();
+      const hay = `${s.id} ${s.last_preview} ${s.channel} ${s.agent_name || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const rowsHtml = filtered.map(s => {
+    const kids = (s.children || []).map(findSummary).filter(Boolean);
+    const parentRow = `
+      <tr class="clickable" onclick="nav('session','${esc(s.id)}')">
+        <td>
+          <div style="display:flex;align-items:center;gap:9px">
+            <span class="dot ${s.status==='running'?'dot-run':'dot-ok'}"></span>
+            <div style="min-width:0">
+              <div style="font-weight:700;max-width:440px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sessionTitle(s))}</div>
+              <div class="mono mut" style="font-size:11px">${esc(s.id)}</div>
+            </div>
+          </div>
+        </td>
+        <td><span class="badge b-type">${esc(s.channel || 'web')}</span></td>
+        <td><span class="badge b-mut">@${esc(s.agent_name || 'lead')}</span></td>
+        <td>${s.status === 'running'
+          ? `<span class="badge b-run">RUNNING</span>`
+          : `<span class="badge b-ok">IDLE</span>`}
+          ${s.queued_count ? `<span class="badge b-warn" style="margin-left:4px">+${s.queued_count} q</span>` : ''}
+        </td>
+        <td class="num">${s.turn_count}</td>
+        <td class="num">${fmtCost(s.total_cost_micro_usd)}</td>
+        <td class="mono mut" style="font-size:11.5px">${esc(relTime(s.updated_at_ms))}</td>
+      </tr>`;
+
+    const childRows = kids.map(ch => `
+      <tr class="clickable child-row" onclick="nav('session','${esc(ch.id)}')">
+        <td style="padding-left:34px">
+          <div style="display:flex;align-items:center;gap:7px">
+            <span class="mono mut">↳</span>
+            <span class="dot ${ch.status==='running'?'dot-run':'dot-ok'}"></span>
+            <span style="font-weight:600;font-size:12.5px;max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sessionTitle(ch))}</span>
+          </div>
+        </td>
+        <td><span class="badge b-purp">sub-agent</span></td>
+        <td><span class="badge b-mut">@${esc(ch.agent_name || 'sub')}</span></td>
+        <td>${ch.status === 'running' ? `<span class="badge b-run">RUNNING</span>` : `<span class="badge b-ok">DONE</span>`}</td>
+        <td class="num">${ch.turn_count}</td>
+        <td class="num">${fmtCost(ch.total_cost_micro_usd)}</td>
+        <td class="mono mut" style="font-size:11px">${esc(relTime(ch.updated_at_ms))}</td>
+      </tr>`).join('');
+
+    return parentRow + childRows;
+  }).join('');
+
+  c.innerHTML = `
+    <div class="panel">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <div class="filter-pills">
+            ${[
+              ['all','All', roots.length],
+              ['running','Running', roots.filter(s=>s.status==='running').length],
+              ['idle','Idle', roots.filter(s=>s.status==='idle').length],
+              ['slack','Slack', roots.filter(s=>sessionSource(s)==='slack').length],
+              ['web','Web', roots.filter(s=>sessionSource(s)==='web').length]
+            ].map(([k,lbl,n]) => `<button class="fpill ${STATE.sessionFilter===k?'active':''}" onclick="STATE.sessionFilter='${k}';render()">${lbl}<span class="n">${n}</span></button>`).join('')}
+          </div>
+        </div>
+        <div class="toolbar-right">
+          <input type="text" placeholder="Filter threads, channels, @agent…" style="width:240px" value="${esc(STATE.sessionSearch)}" oninput="STATE.sessionSearch=this.value;renderSessionsList(document.getElementById('app-content'))" />
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Thread / Sub-agent Tree</th><th>Source</th><th>Agent</th><th>Status</th><th>Turns</th><th>Cost</th><th>Updated</th></tr></thead>
+          <tbody>${rowsHtml || `<tr><td colspan="7" class="mut" style="text-align:center;padding:28px">No matching sessions.</td></tr>`}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+// ─── VIEW 3: SESSION DETAIL ────────────────────────────────────────────────────
+function buildSwarmTimeline(rootSnap) {
+  if (!rootSnap || !(rootSnap.children && rootSnap.children.length)) return null;
+  const members = [rootSnap, ...rootSnap.children.map(cid => DATA.sessionCache[cid]).filter(Boolean)];
+  const spanOf = s => {
+    const turns = s.turns || [];
+    const start = turns.length ? turns[0].at_ms : (s.updated_at_ms || Date.now());
+    const lastTurn = turns.length ? turns[turns.length - 1].at_ms : start;
+    const end = s.status === 'running' ? Math.max(Date.now(), lastTurn + 1000) : Math.max(lastTurn, s.updated_at_ms || start);
+    return { start, end: Math.max(end, start + 500) };
+  };
+  const spans = members.map(m => ({ snap: m, ...spanOf(m) }));
+  const tMin = Math.min(...spans.map(x => x.start));
+  const tMax = Math.max(...spans.map(x => x.end), tMin + 1000);
+  const total = Math.max(1000, tMax - tMin);
+
+  return spans.map((item, idx) => {
+    const s = item.snap;
+    const left = Math.max(0, Math.min(95, ((item.start - tMin) / total) * 100));
+    const width = Math.max(4, Math.min(100 - left, ((item.end - item.start) / total) * 100));
+    const durSec = ((item.end - item.start) / 1000).toFixed(1) + (s.status === 'running' ? 's…' : 's');
+    const hasErr = (s.turns || []).some(t => t.role === 'error');
+    const kind = idx === 0
+      ? (s.status === 'running' ? 'run' : 'parent')
+      : (s.status === 'running' ? 'run' : (hasErr ? 'bad' : 'ok'));
+    const firstUser = (s.turns || []).find(t => t.role === 'user');
+    return {
+      id: s.id,
+      label: idx === 0 ? `@${s.agent_name || 'lead'} (parent)` : `@${s.agent_name || 'sub-agent'}`,
+      sub: firstUser ? firstUser.text.slice(0, 48) : s.id,
+      start: left,
+      width,
+      dur: durSec,
+      kind
+    };
+  });
+}
+
+function renderSessionDetail(c) {
+  const s = DATA.sessionCache[STATE.sessionId];
+  if (!s) {
+    c.innerHTML = `<div class="empty-box" style="margin:24px">Loading session <code>${esc(STATE.sessionId)}</code>…</div>`;
+    return;
+  }
+
+  // Preserve textarea draft & scroll if re-rendering on background poll
+  const existingInput = document.getElementById('reply-input');
+  const draftText = existingInput ? existingInput.value : '';
+  const draftHadFocus = existingInput && document.activeElement === existingInput;
+  const prevScroll = document.getElementById('session-scroll');
+  const prevScrollTop = prevScroll ? prevScroll.scrollTop : null;
+  const wasAtBottom = prevScroll ? (prevScroll.scrollHeight - prevScroll.scrollTop - prevScroll.clientHeight < 48) : false;
+
+  const parentSnap = s.parent_session_id ? DATA.sessionCache[s.parent_session_id] : null;
+  const timelineRoot = parentSnap || ((s.children && s.children.length) ? s : null);
+  const timelineRows = buildSwarmTimeline(timelineRoot);
+  const agentName = s.agent_name || 'lead';
+  const agentObj = DATA.agents.find(a => a.name === agentName) || null;
+  const hydratedSkills = agentObj && agentObj.skills && agentObj.skills.length
+    ? agentObj.skills
+    : DATA.skills.map(x => x.name);
+  const hydratedMems = DATA.memories.filter(m => m.scope === 'global' || m.scope === 'agent:' + agentName);
+
+  const turns = s.turns || [];
+  let turnsHtml = '';
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    if (t.role === 'progress') {
+      const cluster = [t];
+      while (i + 1 < turns.length && turns[i + 1].role === 'progress') {
+        cluster.push(turns[++i]);
+      }
+      turnsHtml += `<div class="progress-cluster">
+        ${cluster.map(p => `<div class="prog-item"><span>▸ ${esc(p.text)}</span><span class="prog-time">${esc(clockTime(p.at_ms))}</span></div>`).join('')}
+      </div>`;
+      continue;
+    }
+
+    // Detect ChildDone handoff messages injected into parent session
+    const childMatch = t.role === 'user' && t.author && t.author.startsWith('sub-agent:')
+      ? t.text.match(/^\[Sub-agent ([^\s]+) \(([^)]+)\) (finished|failed)\]\n?([\s\S]*)$/)
+      : null;
+    if (childMatch) {
+      const [, cid, clabel, statusWord, body] = childMatch;
+      turnsHtml += `
+        <div class="turn handoff">
+          <div class="turn-head">
+            <span class="turn-author">
+              <span class="badge ${statusWord==='failed'?'b-bad':'b-purp'}">SUB-AGENT ${statusWord.toUpperCase()}</span>
+              ${esc(clabel)}
+            </span>
+            <span class="turn-meta">
+              <a style="cursor:pointer" onclick="nav('session','${esc(cid)}')">Inspect thread →</a>
+              <span>${esc(clockTime(t.at_ms))}</span>
+            </span>
+          </div>
+          <div class="turn-body">${renderMarkdown(body)}</div>
+        </div>`;
+      continue;
+    }
+
+    if (t.role === 'user') {
+      turnsHtml += `
+        <div class="turn user">
+          <div class="turn-head">
+            <span class="turn-author">${esc(t.author)} <span class="badge b-type">${esc(s.channel || 'web')}</span></span>
+            <span class="turn-meta"><span>${esc(clockTime(t.at_ms))}</span></span>
+          </div>
+          <div class="turn-body">${renderMarkdown(t.text)}</div>
+        </div>`;
+      continue;
+    }
+
+    if (t.role === 'error') {
+      turnsHtml += `
+        <div class="turn error">
+          <div class="turn-head">
+            <span class="turn-author"><span class="badge b-bad">ERROR</span> ${esc(t.author)}</span>
+            <span class="turn-meta"><span>${esc(clockTime(t.at_ms))}</span></span>
+          </div>
+          <div class="turn-body">${renderMarkdown(t.text)}</div>
+        </div>`;
+      continue;
+    }
+
+    // Assistant turn
+    const slugs = extractPageSlugs(t.text);
+    const pageCallouts = slugs.map(slug => {
+      const p = DATA.pages.find(x => x.slug === slug);
+      return `<div class="page-callout">
+        <div>
+          <div style="font-weight:700;font-size:12.5px">◫ ${esc((p && p.title) || slug)}</div>
+          <div class="mono mut" style="font-size:11px">/pages/${esc(slug)}${p ? ' · ' + esc(p.cas_digest.slice(0,18)) + '…' : ''}</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sm btn-ink" onclick="nav('pages','${esc(slug)}')">Preview Page →</button>
+          <a class="btn btn-sm" href="/pages/${encodeURIComponent(slug)}" target="_blank" rel="noopener">↗</a>
+        </div>
+      </div>`;
+    }).join('');
+
+    const footParts = [];
+    if (t.num_turns) footParts.push(`${t.num_turns} steps`);
+    if (t.duration_ms) footParts.push(`${(t.duration_ms / 1000).toFixed(1)}s`);
+    const hasFoot = footParts.length || (t.cost_micro_usd && t.cost_micro_usd > 0);
+
+    turnsHtml += `
+      <div class="turn assistant">
+        <div class="turn-head">
+          <span class="turn-author">${esc(t.author)} <span class="badge b-mut">@${esc(agentName)}</span></span>
+          <span class="turn-meta"><span>${esc(clockTime(t.at_ms))}</span></span>
+        </div>
+        <div class="turn-body">
+          ${renderMarkdown(t.text)}
+          ${pageCallouts}
+        </div>
+        ${hasFoot ? `
+          <div class="turn-foot">
+            <span>${esc(footParts.join(' · ') || 'completed')}</span>
+            <span class="num" style="font-weight:700;color:var(--ink)">${t.cost_micro_usd ? fmtCost(t.cost_micro_usd) : ''}</span>
+          </div>` : ''}
+      </div>`;
+  }
+
+  const ganttHtml = timelineRows ? `
+    <div class="gantt-box">
+      <div class="panel-head" style="padding:7px 13px">
+        <span class="panel-title" style="font-size:12px">Swarm Execution Timeline</span>
+        <span class="panel-meta">click any bar to inspect session</span>
+      </div>
+      <div class="gantt-body">
+        <div class="gantt-axis">
+          <span>Session / Agent</span>
+          <div class="axis-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+          <span style="text-align:right">Dur</span>
+        </div>
+        ${timelineRows.map(r => `
+          <div class="g-row ${r.id===s.id?'current':''}" onclick="nav('session','${esc(r.id)}')">
+            <div>
+              <div class="g-name">${esc(r.label)}</div>
+              <div class="g-sub">${esc(r.sub)}</div>
+            </div>
+            <div class="g-track">
+              <div class="g-bar ${r.kind}" style="left:${r.start}%;width:${r.width}%">${r.kind==='run'?'running…':esc(r.sub)}</div>
+            </div>
+            <div class="g-dur">${esc(r.dur)}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : '';
+
+  const mainStream = STATE.showRawJson
+    ? `<pre class="code-editor" style="min-height:480px;max-width:860px">${esc(JSON.stringify(s, null, 2))}</pre>`
+    : `${ganttHtml}
+       <div class="turns">
+         ${turnsHtml || `<div class="empty-box">No turns yet.</div>`}
+         ${s.status === 'running' ? `
+           <div style="display:flex;align-items:center;gap:9px;padding:10px 14px;background:var(--surface);border:1px solid rgba(27,79,216,0.34);border-radius:3px;font-family:var(--mono);font-size:12px;color:var(--accent)">
+             <span class="dot dot-run"></span>
+             <span>Runner job executing (run ${esc((s.active_run_id || '').slice(0, 8))}) · auto-polling…</span>
+           </div>` : ''}
+         ${(s.queued && s.queued.length) ? `
+           <div class="panel" style="margin-bottom:0;border-color:rgba(154,91,0,0.42)">
+             <div class="panel-head" style="background-image:var(--dither-warn);padding:6px 12px">
+               <span class="panel-title" style="font-size:12px;color:var(--warn)">Queued for Next Coalesced Turn (${s.queued.length})</span>
+             </div>
+             <div class="panel-body" style="padding:9px 12px">
+               ${s.queued.map(q => `<div style="font-size:12.5px"><strong>${esc(q.user)}</strong> <span class="mono mut" style="font-size:10.5px">${esc(clockTime(q.at_ms))}</span>: ${esc(q.text)}</div>`).join('')}
+             </div>
+           </div>` : ''}
+       </div>`;
+
+  const agentOptions = [
+    `<option value="">keep current (@${esc(agentName)})</option>`,
+    ...DATA.agents.map(a => `<option value="${esc(a.name)}">@${esc(a.name)}${a.model ? ' (' + esc(a.model.replace('claude-','')) + ')' : ''}</option>`)
+  ].join('');
+
+  c.innerHTML = `
+    <div class="session-layout">
+      <div class="session-main">
+        <div class="session-banner">
+          <div style="display:flex;align-items:center;gap:9px;min-width:0">
+            <span class="dot ${s.status==='running'?'dot-run':'dot-ok'}"></span>
+            <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.id)}</strong>
+            <span class="badge b-mut">@${esc(agentName)}</span>
+            <span class="badge ${s.status==='running'?'b-run':'b-ok'}">${s.status.toUpperCase()}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="mono mut" style="font-size:11.5px">${fmtCost(s.total_cost_micro_usd)}</span>
+            <button class="btn btn-sm ${STATE.showRawJson?'btn-on':''}" onclick="STATE.showRawJson=!STATE.showRawJson;render()">Snapshot JSON</button>
+          </div>
+        </div>
+
+        <div class="session-scroll" id="session-scroll">${mainStream}</div>
+
+        <div class="composer">
+          <div class="composer-box">
+            <textarea id="reply-input" placeholder="Reply in session… (Cmd+Enter to send)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendReply()">${esc(draftText)}</textarea>
+            <div class="composer-bar">
+              <div class="composer-left">
+                <span class="mono mut" style="font-size:10.5px">AGENT</span>
+                <select id="reply-agent">${agentOptions}</select>
+                <span class="mono mut" style="font-size:10.5px">${s.reply_to_slack ? '↳ replies also post to Slack ' + esc(s.channel) : '↳ web session'}</span>
+              </div>
+              <button class="btn btn-sm btn-ink" id="reply-send-btn" onclick="sendReply()">Send Turn ↵</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <aside class="inspector">
+        <div class="insp-card">
+          <div class="insp-head"><span>Durable Object</span><span class="mono">Session</span></div>
+          <div class="insp-body">
+            <div class="kv-row"><span class="kv-k">id</span><span class="kv-v" style="cursor:pointer" onclick="copyText('${esc(s.id)}','session id')">${esc(s.id)}</span></div>
+            <div class="kv-row"><span class="kv-k">channel</span><span class="kv-v">${esc(s.channel || 'web')}</span></div>
+            <div class="kv-row"><span class="kv-k">agent</span><span class="kv-v">@${esc(agentName)}</span></div>
+            <div class="kv-row"><span class="kv-k">model</span><span class="kv-v">${esc((agentObj && agentObj.model) || 'default')}</span></div>
+            <div class="kv-row"><span class="kv-k">total cost</span><span class="kv-v">${fmtCost(s.total_cost_micro_usd)}</span></div>
+            <div class="kv-row"><span class="kv-k">updated</span><span class="kv-v">${esc(relTime(s.updated_at_ms))}</span></div>
+            <div class="kv-row"><span class="kv-k">claude_sid</span><span class="kv-v" style="cursor:pointer" onclick="copyText('${esc(s.claude_session_id||'')}','claude session')">${esc(s.claude_session_id ? s.claude_session_id.slice(0,18)+'…' : '—')}</span></div>
+            <div class="kv-row"><span class="kv-k">session_cas</span><span class="kv-v" style="cursor:pointer" onclick="copyText('${esc(s.session_cas||'')}','CAS digest')">${esc(s.session_cas ? s.session_cas.slice(0,18)+'…' : '—')}</span></div>
+          </div>
+        </div>
+
+        ${s.parent_session_id ? `
+          <div class="insp-card">
+            <div class="insp-head"><span>Parent Session</span></div>
+            <div class="insp-body">
+              <a style="font-weight:600;font-size:12px;cursor:pointer;display:block;word-break:break-all" onclick="nav('session','${esc(s.parent_session_id)}')">← ${esc(s.parent_session_id)}</a>
+            </div>
+          </div>` : ''}
+
+        ${(s.children && s.children.length) ? `
+          <div class="insp-card">
+            <div class="insp-head"><span>Sub-agents</span><span>${s.children.length}</span></div>
+            <div class="insp-body" style="padding:6px 9px">
+              ${s.children.map(cid => {
+                const ch = DATA.sessionCache[cid] || findSummary(cid);
+                const status = ch ? ch.status : 'idle';
+                const aname = (ch && ch.agent_name) || 'sub-agent';
+                const cost = ch ? ch.total_cost_micro_usd : 0;
+                return `<div class="kv-row" style="cursor:pointer;align-items:center" onclick="nav('session','${esc(cid)}')">
+                  <div style="min-width:0">
+                    <div style="font-weight:600;font-size:12px;display:flex;align-items:center;gap:6px">
+                      <span class="dot ${status==='running'?'dot-run':'dot-ok'}"></span>@${esc(aname)}
+                    </div>
+                    <div class="mono mut" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(cid)}</div>
+                  </div>
+                  <span class="num mut" style="font-size:10.5px">${fmtCost(cost)}</span>
+                </div>`;
+              }).join('')}
+            </div>
+          </div>` : ''}
+
+        <div class="insp-card">
+          <div class="insp-head"><span>Hydrated Context</span><span class="mono">per turn</span></div>
+          <div class="insp-body">
+            <div class="kv-row"><span class="kv-k">SOUL.md</span><span class="kv-v">${agentObj ? `<a style="cursor:pointer" onclick="nav('agents','${esc(agentObj.name)}')">@${esc(agentObj.name)}</a>` : 'none'}</span></div>
+            <div class="kv-row"><span class="kv-k">skills</span><span class="kv-v">${hydratedSkills.length} loaded</span></div>
+            ${hydratedSkills.length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin:6px 0 8px">
+              ${hydratedSkills.map(sk => `<span class="badge b-type" style="cursor:pointer" onclick="nav('skills','${esc(sk)}')">${esc(sk)}</span>`).join('')}
+            </div>` : ''}
+            <div class="kv-row"><span class="kv-k">CLAUDE.md</span><span class="kv-v"><a style="cursor:pointer" onclick="STATE.memoryTab='compiled';nav('memories')">${hydratedMems.length} memories</a></span></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  `;
+
+  const sc = document.getElementById('session-scroll');
+  if (sc && prevScrollTop !== null) {
+    sc.scrollTop = wasAtBottom ? sc.scrollHeight : prevScrollTop;
+  }
+  if (draftHadFocus) {
+    const inp = document.getElementById('reply-input');
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  }
+}
+
+async function sendReply() {
+  const ta = document.getElementById('reply-input');
+  const text = (ta.value || '').trim();
+  if (!text || !STATE.sessionId) return;
+  const agentSel = document.getElementById('reply-agent').value || null;
+  const btn = document.getElementById('reply-send-btn');
+  if (btn) btn.disabled = true;
+  try {
+    await apiPostJson('/api/sessions/' + encodeURIComponent(STATE.sessionId) + '/messages', {
+      text,
+      agent_name: agentSel || undefined
+    });
+    ta.value = '';
+    toast('Turn dispatched');
+    await loadSessionSnapshot(STATE.sessionId);
+    await loadCatalogAndIndex();
+    render();
+    const sc = document.getElementById('session-scroll');
+    if (sc) sc.scrollTop = sc.scrollHeight;
+  } catch (e) {
+    setError('Send failed: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ─── VIEW 4: AGENTS CATALOG ────────────────────────────────────────────────────
+function activeAgentObj() {
+  if (STATE.agentDraft) return STATE.agentDraft;
+  const found = DATA.agents.find(x => x.name === STATE.selectedAgent) || DATA.agents[0];
+  if (found) {
+    STATE.selectedAgent = found.name;
+    return { ...found, skills: [...(found.skills || [])] };
+  }
+  return { name: '', description: '', model: '', harness: '', skills: [], soul_md: '' };
+}
+
+function renderAgentsView(c) {
+  const a = activeAgentObj();
+  const isNew = !DATA.agents.some(x => x.name === a.name);
+  const allSkills = !a.skills || a.skills.length === 0;
+
+  c.innerHTML = `
+    <div class="md-split">
+      <div class="md-list">
+        <div class="md-list-top">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:12.5px">Dynamic Agents (${DATA.agents.length})</strong>
+            <button class="btn btn-xs btn-ink" onclick="startNewAgent()">+ New</button>
+          </div>
+        </div>
+        <div class="md-list-items">
+          ${DATA.agents.map(item => `
+            <div class="md-item ${!isNew && item.name===a.name?'active':''}" onclick="STATE.selectedAgent='${esc(item.name)}';STATE.agentDraft=null;STATE.agentPreview=false;render()">
+              <div class="md-item-title">
+                <span>@${esc(item.name)}</span>
+                ${item.name==='lead' ? '<span class="badge b-ok">default</span>' : `<span class="badge b-type">${esc((item.model||'default').replace('claude-',''))}</span>`}
+              </div>
+              <div class="md-item-desc">${esc(item.description || 'No description')}</div>
+              <div class="md-item-meta">
+                <span>${item.skills && item.skills.length ? item.skills.length + ' skills' : 'all skills'}</span>
+                <span>·</span>
+                <span>${esc(item.harness || 'claude')}</span>
+              </div>
+            </div>
+          `).join('') || `<div class="mut" style="padding:14px;font-size:12px">No agents yet. Create <code>lead</code> to define the default persona.</div>`}
+        </div>
+      </div>
+
+      <div class="md-detail">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+          <div>
+            <h2 style="margin:0;font-size:18px;display:flex;align-items:center;gap:8px">${a.name ? '@' + esc(a.name) : 'New Agent'} ${a.name==='lead'?'<span class="badge b-ok">DEFAULT PERSONA</span>':''}</h2>
+            <div class="mono mut" style="font-size:11.5px;margin-top:2px">Hydrated via Catalog DO → --append-system-prompt</div>
+          </div>
+          <div style="display:flex;gap:8px">
+            ${!isNew ? `<button class="btn btn-sm btn-danger" onclick="deleteAgent('${esc(a.name)}')">Delete</button>` : ''}
+            <button class="btn btn-sm btn-ink" onclick="saveAgent()">Save Agent</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-body">
+            <div class="form-grid">
+              <div class="field" style="margin:0">
+                <label>Agent Name</label>
+                <input type="text" id="ag-name" placeholder="e.g. lead, researcher, coder" value="${esc(a.name)}" oninput="syncAgentDraft()" />
+              </div>
+              <div class="field" style="margin:0">
+                <label>Model Override</label>
+                <input type="text" id="ag-model" list="model-presets" placeholder="blank = default (e.g. sonnet, opus)" value="${esc(a.model || '')}" oninput="syncAgentDraft()" />
+                <datalist id="model-presets">
+                  <option value="sonnet"></option>
+                  <option value="opus"></option>
+                  <option value="haiku"></option>
+                  <option value="claude-sonnet-4-6"></option>
+                  <option value="claude-opus-4-6"></option>
+                </datalist>
+              </div>
+            </div>
+            <div class="field">
+              <label>Short Description</label>
+              <input type="text" id="ag-desc" placeholder="What this agent specializes in" value="${esc(a.description || '')}" oninput="syncAgentDraft()" />
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label>Attached Skills <span class="mut" style="text-transform:none">(none selected = all skills hydrated)</span></label>
+              <div class="chip-grid">
+                <span class="chip ${allSkills?'on':''}" onclick="toggleAgentAllSkills()">★ All skills</span>
+                ${DATA.skills.map(sk => {
+                  const on = (a.skills || []).includes(sk.name);
+                  return `<span class="chip ${on?'on':''}" onclick="toggleAgentSkill('${esc(sk.name)}')">${esc(sk.name)}</span>`;
+                }).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">SOUL.md / System Prompt</span>
+            <div class="filter-pills">
+              <button class="fpill ${!STATE.agentPreview?'active':''}" onclick="STATE.agentPreview=false;render()">Edit</button>
+              <button class="fpill ${STATE.agentPreview?'active':''}" onclick="syncAgentDraft();STATE.agentPreview=true;render()">Preview</button>
+            </div>
+          </div>
+          <div class="panel-body" style="padding:12px">
+            ${STATE.agentPreview
+              ? `<div class="turn-body" style="padding:4px 6px">${renderMarkdown(a.soul_md || '_Empty SOUL.md_')}</div>`
+              : `<textarea class="code-editor" id="ag-soul" placeholder="SOUL / system prompt markdown…" oninput="syncAgentDraft()">${esc(a.soul_md || '')}</textarea>`}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function syncAgentDraft() {
+  const cur = activeAgentObj();
+  const n = document.getElementById('ag-name');
+  const m = document.getElementById('ag-model');
+  const d = document.getElementById('ag-desc');
+  const s = document.getElementById('ag-soul');
+  STATE.agentDraft = {
+    name: n ? n.value : cur.name,
+    model: m ? m.value : cur.model,
+    description: d ? d.value : cur.description,
+    harness: cur.harness || '',
+    skills: [...(cur.skills || [])],
+    soul_md: s ? s.value : cur.soul_md
+  };
+}
+function startNewAgent() {
+  STATE.agentDraft = { name: '', description: '', model: '', harness: '', skills: [], soul_md: '' };
+  STATE.agentPreview = false;
+  render();
+  setTimeout(() => document.getElementById('ag-name')?.focus(), 20);
+}
+function toggleAgentAllSkills() {
+  syncAgentDraft();
+  STATE.agentDraft.skills = [];
+  render();
+}
+function toggleAgentSkill(name) {
+  syncAgentDraft();
+  const idx = STATE.agentDraft.skills.indexOf(name);
+  if (idx >= 0) STATE.agentDraft.skills.splice(idx, 1);
+  else STATE.agentDraft.skills.push(name);
+  render();
+}
+async function saveAgent() {
+  syncAgentDraft();
+  const a = STATE.agentDraft;
+  const name = (a.name || '').trim();
+  if (!name) return toast('Agent name is required');
+  try {
+    await apiPostJson('/api/agents', {
+      name,
+      description: a.description || '',
+      soul_md: a.soul_md || '',
+      harness: a.harness || '',
+      model: (a.model || '').trim(),
+      skills: a.skills || [],
+      updated_at_ms: 0
+    });
+    STATE.selectedAgent = name;
+    STATE.agentDraft = null;
+    toast(`Saved agent @${name}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Save agent failed: ' + e.message); }
+}
+async function deleteAgent(name) {
+  if (!confirm(`Delete agent @${name}?`)) return;
+  try {
+    await apiPostJson('/api/agents/' + encodeURIComponent(name) + '/delete', {});
+    STATE.selectedAgent = null;
+    STATE.agentDraft = null;
+    toast(`Deleted @${name}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Delete agent failed: ' + e.message); }
+}
+
+// ─── VIEW 5: SKILLS LIBRARY ────────────────────────────────────────────────────
+function activeSkillObj() {
+  if (STATE.skillDraft) return STATE.skillDraft;
+  const found = DATA.skills.find(x => x.name === STATE.selectedSkill) || DATA.skills[0];
+  if (found) { STATE.selectedSkill = found.name; return { ...found }; }
+  return { name: '', description: '', content_md: '' };
+}
+
+function renderSkillsView(c) {
+  const sk = activeSkillObj();
+  const isNew = !DATA.skills.some(x => x.name === sk.name);
+
+  c.innerHTML = `
+    <div class="md-split">
+      <div class="md-list">
+        <div class="md-list-top">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:12.5px">Skills (${DATA.skills.length})</strong>
+            <button class="btn btn-xs btn-ink" onclick="startNewSkill()">+ New</button>
+          </div>
+        </div>
+        <div class="md-list-items">
+          ${DATA.skills.map(item => `
+            <div class="md-item ${!isNew && item.name===sk.name?'active':''}" onclick="STATE.selectedSkill='${esc(item.name)}';STATE.skillDraft=null;render()">
+              <div class="md-item-title"><span>⚡ ${esc(item.name)}</span></div>
+              <div class="md-item-desc">${esc(item.description || 'No description')}</div>
+              <div class="md-item-meta"><span>.claude/skills/${esc(item.name)}/SKILL.md</span></div>
+            </div>
+          `).join('') || `<div class="mut" style="padding:14px;font-size:12px">No skills yet.</div>`}
+        </div>
+      </div>
+
+      <div class="md-detail">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
+          <div>
+            <h2 style="margin:0;font-size:18px">${sk.name ? esc(sk.name) : 'New Skill'}</h2>
+            <div class="mono mut" style="font-size:11.5px;margin-top:2px">Hydrated to <code>.claude/skills/${esc(sk.name || '<name>')}/SKILL.md</code></div>
+          </div>
+          <div style="display:flex;gap:8px">
+            ${!isNew ? `<button class="btn btn-sm btn-danger" onclick="deleteSkill('${esc(sk.name)}')">Delete</button>` : ''}
+            <button class="btn btn-sm btn-ink" onclick="saveSkill()">Save Skill</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-body">
+            <div class="form-grid" style="margin-bottom:0">
+              <div class="field" style="margin:0">
+                <label>Skill Name</label>
+                <input type="text" id="sk-name" placeholder="e.g. rust-style" value="${esc(sk.name)}" />
+              </div>
+              <div class="field" style="margin:0">
+                <label>Activation Description</label>
+                <input type="text" id="sk-desc" placeholder="When Claude should activate this skill" value="${esc(sk.description || '')}" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><span class="panel-title">SKILL.md Body</span><span class="panel-meta">Markdown</span></div>
+          <div class="panel-body" style="padding:12px">
+            <textarea class="code-editor" id="sk-body" placeholder="SKILL.md markdown instructions…">${esc(sk.content_md || '')}</textarea>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+function startNewSkill() {
+  STATE.skillDraft = { name: '', description: '', content_md: '' };
+  render();
+  setTimeout(() => document.getElementById('sk-name')?.focus(), 20);
+}
+async function saveSkill() {
+  const name = (document.getElementById('sk-name').value || '').trim();
+  if (!name) return toast('Skill name is required');
+  try {
+    await apiPostJson('/api/skills', {
+      name,
+      description: document.getElementById('sk-desc').value || '',
+      content_md: document.getElementById('sk-body').value || '',
+      updated_at_ms: 0
+    });
+    STATE.selectedSkill = name;
+    STATE.skillDraft = null;
+    toast(`Saved skill ${name}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Save skill failed: ' + e.message); }
+}
+async function deleteSkill(name) {
+  if (!confirm(`Delete skill ${name}?`)) return;
+  try {
+    await apiPostJson('/api/skills/' + encodeURIComponent(name) + '/delete', {});
+    STATE.selectedSkill = null;
+    STATE.skillDraft = null;
+    toast(`Deleted skill ${name}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Delete skill failed: ' + e.message); }
+}
+
+// ─── VIEW 6: SHARED MEMORIES ───────────────────────────────────────────────────
+function memId(m) { return `${m.scope}\0${m.key}`; }
+function activeMemoryObj() {
+  if (STATE.memDraft) return STATE.memDraft;
+  const found = DATA.memories.find(m => memId(m) === STATE.selectedMemKey) || DATA.memories[0];
+  if (found) { STATE.selectedMemKey = memId(found); return { ...found }; }
+  return { scope: 'global', key: '', content_md: '', updated_at_ms: 0 };
+}
+
+function renderMemoriesView(c) {
+  const scopes = ['all', ...new Set(DATA.memories.map(m => m.scope))];
+  const visible = DATA.memories.filter(m => STATE.memoryScopeFilter === 'all' || m.scope === STATE.memoryScopeFilter);
+  const current = activeMemoryObj();
+  const isNew = !DATA.memories.some(m => memId(m) === memId(current));
+
+  const compiledMd = DATA.memories
+    .map(m => `## [${m.scope}] ${m.key}\n${m.content_md}`)
+    .join('\n\n') || '# (No shared memories saved yet)';
+
+  c.innerHTML = `
+    <div class="md-split">
+      <div class="md-list">
+        <div class="md-list-top">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:12.5px">Memories (${DATA.memories.length})</strong>
+            <button class="btn btn-xs btn-ink" onclick="startNewMemory()">+ New</button>
+          </div>
+          <div class="chip-grid">
+            ${scopes.map(sc => `<span class="chip ${STATE.memoryScopeFilter===sc?'on':''}" onclick="STATE.memoryScopeFilter='${esc(sc)}';render()">${esc(sc)}</span>`).join('')}
+          </div>
+        </div>
+        <div class="md-list-items">
+          ${visible.map(m => `
+            <div class="md-item ${!isNew && memId(m)===memId(current)?'active':''}" onclick="STATE.selectedMemKey='${esc(memId(m))}';STATE.memDraft=null;STATE.memoryTab='editor';render()">
+              <div class="md-item-title">
+                <span>${esc(m.key)}</span>
+                <span class="badge ${m.scope==='global'?'b-teal':'b-purp'}">${esc(m.scope)}</span>
+              </div>
+              <div class="md-item-desc">${esc((m.content_md||'').replace(/\n/g,' '))}</div>
+              <div class="md-item-meta"><span>updated ${esc(relTime(m.updated_at_ms))}</span></div>
+            </div>
+          `).join('') || `<div class="mut" style="padding:14px;font-size:12px">No shared memories yet.</div>`}
+        </div>
+      </div>
+
+      <div class="md-detail">
+        <div class="tabs">
+          <div class="tab ${STATE.memoryTab==='editor'?'active':''}" onclick="STATE.memoryTab='editor';render()">Edit Memory</div>
+          <div class="tab ${STATE.memoryTab==='compiled'?'active':''}" onclick="STATE.memoryTab='compiled';render()">Compiled CLAUDE.md Preview</div>
+        </div>
+
+        ${STATE.memoryTab === 'compiled' ? `
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">Hydrated CLAUDE.md</span>
+              <button class="btn btn-xs" onclick="copyText(DATA.memories.map(m=>'## ['+m.scope+'] '+m.key+'\\n'+m.content_md).join('\\n\\n'),'CLAUDE.md')">Copy</button>
+            </div>
+            <div class="panel-body" style="padding:12px">
+              <pre class="code-editor" style="margin:0;white-space:pre-wrap">${esc(compiledMd)}</pre>
+            </div>
+          </div>
+        ` : `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+            <div>
+              <h2 style="margin:0;font-size:18px">${current.key ? esc(current.key) : 'New Memory'}</h2>
+              <div class="mono mut" style="font-size:11.5px">Injected into runner <code>CLAUDE.md</code> for scope <code>${esc(current.scope || 'global')}</code></div>
+            </div>
+            <div style="display:flex;gap:8px">
+              ${!isNew ? `<button class="btn btn-sm btn-danger" onclick="deleteMemory('${esc(current.scope)}','${esc(current.key)}')">Delete</button>` : ''}
+              <button class="btn btn-sm btn-ink" onclick="saveMemory()">Save Memory</button>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-body">
+              <div class="form-grid" style="margin-bottom:0">
+                <div class="field" style="margin:0"><label>Scope</label><input type="text" id="mem-scope" placeholder="global or agent:<name>" value="${esc(current.scope || 'global')}" /></div>
+                <div class="field" style="margin:0"><label>Key</label><input type="text" id="mem-key" placeholder="e.g. infra-notes" value="${esc(current.key || '')}" /></div>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span class="panel-title">Memory Markdown</span></div>
+            <div class="panel-body" style="padding:12px">
+              <textarea class="code-editor" id="mem-body" placeholder="Shared memory markdown…">${esc(current.content_md || '')}</textarea>
+            </div>
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+}
+function startNewMemory() {
+  STATE.memDraft = { scope: 'global', key: '', content_md: '', updated_at_ms: 0 };
+  STATE.memoryTab = 'editor';
+  render();
+  setTimeout(() => document.getElementById('mem-key')?.focus(), 20);
+}
+async function saveMemory() {
+  const scope = (document.getElementById('mem-scope').value || '').trim() || 'global';
+  const key = (document.getElementById('mem-key').value || '').trim();
+  if (!key) return toast('Memory key is required');
+  try {
+    await apiPostJson('/api/memories', {
+      scope,
+      key,
+      content_md: document.getElementById('mem-body').value || '',
+      updated_at_ms: 0
+    });
+    STATE.selectedMemKey = `${scope}\0${key}`;
+    STATE.memDraft = null;
+    toast(`Saved memory ${scope}/${key}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Save memory failed: ' + e.message); }
+}
+async function deleteMemory(scope, key) {
+  if (!confirm(`Delete memory ${scope}/${key}?`)) return;
+  try {
+    await apiPostJson('/api/memories/delete', { scope, key });
+    STATE.selectedMemKey = null;
+    STATE.memDraft = null;
+    toast(`Deleted ${scope}/${key}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Delete memory failed: ' + e.message); }
+}
+
+// ─── VIEW 7: PUBLISHED PAGES ───────────────────────────────────────────────────
+function renderPagesView(c) {
+  const p = DATA.pages.find(x => x.slug === STATE.selectedPage) || DATA.pages[0] || null;
+  if (p) STATE.selectedPage = p.slug;
+
+  c.innerHTML = `
+    <div class="md-split">
+      <div class="md-list">
+        <div class="md-list-top">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:12.5px">Published Pages (${DATA.pages.length})</strong>
+            <button class="btn btn-xs btn-ink" onclick="openNewPageModal()">+ Publish</button>
+          </div>
+        </div>
+        <div class="md-list-items">
+          ${DATA.pages.map(item => `
+            <div class="md-item ${p && item.slug===p.slug?'active':''}" onclick="selectPage('${esc(item.slug)}')">
+              <div class="md-item-title"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.slug)}</span></div>
+              <div class="md-item-desc">${esc(item.title || item.slug)}</div>
+              <div class="md-item-meta"><span>${esc(relTime(item.updated_at_ms))}</span><span>·</span><span>${esc((item.cas_digest||'').slice(0,14))}…</span></div>
+            </div>
+          `).join('') || `<div class="mut" style="padding:14px;font-size:12px">No published pages yet. Agents can publish via <code>publish_page</code> MCP tool, or click "+ Publish".</div>`}
+        </div>
+      </div>
+
+      <div class="md-detail" style="padding:16px 20px">
+        ${!p ? `<div class="empty-box">Select or publish an HTML page to preview it here.</div>` : `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+            <div style="min-width:0">
+              <h2 style="margin:0;font-size:17px">${esc(p.title || p.slug)}</h2>
+              <div class="mono mut" style="font-size:11px;margin-top:2px">
+                /pages/${esc(p.slug)} · ${esc(p.cas_digest)}
+                ${p.session_id ? ` · <a style="cursor:pointer" onclick="nav('session','${esc(p.session_id)}')">source session →</a>` : ''}
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <div class="filter-pills">
+                <button class="fpill ${STATE.pageViewMode==='preview'?'active':''}" onclick="setPageMode('preview')">Live Preview</button>
+                <button class="fpill ${STATE.pageViewMode==='source'?'active':''}" onclick="setPageMode('source')">HTML Source</button>
+              </div>
+              <a class="btn btn-sm" href="/pages/${encodeURIComponent(p.slug)}" target="_blank" rel="noopener">Open ↗</a>
+              <button class="btn btn-sm" onclick="copyText(window.location.origin + '/pages/${encodeURIComponent(p.slug)}','page URL')">Copy URL</button>
+              <button class="btn btn-sm btn-danger" onclick="deletePage('${esc(p.slug)}')">Delete</button>
+            </div>
+          </div>
+
+          ${STATE.pageViewMode === 'preview'
+            ? `<div class="page-frame-wrap"><iframe sandbox="allow-same-origin allow-scripts" src="/pages/${encodeURIComponent(p.slug)}"></iframe></div>`
+            : `<pre class="code-editor" style="min-height:460px;white-space:pre-wrap">${esc(DATA.pageHtmlCache[p.slug] ?? 'Loading HTML source…')}</pre>`}
+        `}
+      </div>
+    </div>
+  `;
+}
+
+async function selectPage(slug) {
+  STATE.selectedPage = slug;
+  render();
+  if (STATE.pageViewMode === 'source') {
+    await loadPageSource(slug).catch(() => {});
+    render();
+  }
+}
+async function setPageMode(mode) {
+  STATE.pageViewMode = mode;
+  render();
+  if (mode === 'source' && STATE.selectedPage) {
+    await loadPageSource(STATE.selectedPage).catch(() => {});
+    render();
+  }
+}
+function openNewPageModal() {
+  document.getElementById('new-page-modal').classList.add('open');
+  setTimeout(() => document.getElementById('np-slug').focus(), 30);
+}
+async function publishNewPage() {
+  const slug = (document.getElementById('np-slug').value || '').trim();
+  const title = (document.getElementById('np-title').value || '').trim();
+  const html = document.getElementById('np-html').value || '';
+  if (!slug || !html.trim()) return toast('Slug and HTML are required');
+  try {
+    await apiPostJson('/api/pages', { slug, title, html, session_id: '' });
+    delete DATA.pageHtmlCache[slug];
+    document.getElementById('np-slug').value = '';
+    document.getElementById('np-title').value = '';
+    document.getElementById('np-html').value = '';
+    closeModal('new-page-modal');
+    STATE.selectedPage = slug;
+    STATE.pageViewMode = 'preview';
+    toast(`Published /pages/${slug}`);
+    await loadCatalogAndIndex();
+    nav('pages', slug);
+  } catch (e) { setError('Publish page failed: ' + e.message); }
+}
+async function deletePage(slug) {
+  if (!confirm(`Delete page /pages/${slug}?`)) return;
+  try {
+    await apiPostJson('/api/pages/' + encodeURIComponent(slug) + '/delete', {});
+    delete DATA.pageHtmlCache[slug];
+    STATE.selectedPage = null;
+    toast(`Deleted /pages/${slug}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Delete page failed: ' + e.message); }
+}
+
+// ─── MODALS & COMMAND PALETTE ──────────────────────────────────────────────────
+function openNewSessionModal() {
+  const sel = document.getElementById('ns-agent');
+  sel.innerHTML = `<option value="">default (@lead)</option>` +
+    DATA.agents.map(a => `<option value="${esc(a.name)}">@${esc(a.name)}${a.model ? ' (' + esc(a.model.replace('claude-','')) + ')' : ''}</option>`).join('');
+  document.getElementById('new-session-modal').classList.add('open');
+  setTimeout(() => document.getElementById('ns-prompt').focus(), 40);
+}
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+async function createNewSession() {
+  const agent = document.getElementById('ns-agent').value || undefined;
+  const label = (document.getElementById('ns-label').value || '').trim() || undefined;
+  const prompt = (document.getElementById('ns-prompt').value || '').trim();
+  if (!prompt) return toast('Enter a prompt first');
+  const btn = document.getElementById('ns-submit');
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await apiPostJson('/api/messages', {
+      text: prompt,
+      agent_name: agent,
+      session_id: label
+    });
+    document.getElementById('ns-prompt').value = '';
+    document.getElementById('ns-label').value = '';
+    closeModal('new-session-modal');
+    toast(`Started session ${resp.session_id}`);
+    await loadCatalogAndIndex();
+    await nav('session', resp.session_id);
+  } catch (e) {
+    setError('Failed to start session: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openCmdK() {
+  document.getElementById('cmdk-modal').classList.add('open');
+  const inp = document.getElementById('cmdk-input');
+  inp.value = '';
+  renderCmdK();
+  setTimeout(() => inp.focus(), 30);
+}
+function renderCmdK() {
+  const q = (document.getElementById('cmdk-input').value || '').toLowerCase();
+  const items = [
+    ...DATA.sessions.map(s => ({ kind: 'SESSION', title: sessionTitle(s), sub: `${s.id} · @${s.agent_name || 'lead'}`, fn: () => nav('session', s.id) })),
+    ...DATA.agents.map(a => ({ kind: 'AGENT', title: '@' + a.name, sub: a.description || 'Agent persona', fn: () => nav('agents', a.name) })),
+    ...DATA.skills.map(s => ({ kind: 'SKILL', title: s.name, sub: s.description || 'Skill', fn: () => nav('skills', s.name) })),
+    ...DATA.pages.map(p => ({ kind: 'PAGE', title: p.title || p.slug, sub: '/pages/' + p.slug, fn: () => nav('pages', p.slug) }))
+  ].filter(x => !q || (x.title + ' ' + x.sub + ' ' + x.kind).toLowerCase().includes(q)).slice(0, 12);
+
+  document.getElementById('cmdk-list').innerHTML = items.map((it, idx) => `
+    <div class="cmdk-item" onclick="window._cmdkFns[${idx}]();closeModal('cmdk-modal')">
+      <div style="min-width:0">
+        <div style="font-weight:600;font-size:13px">${esc(it.title)}</div>
+        <div class="mono mut" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.sub)}</div>
+      </div>
+      <span class="badge b-type">${it.kind}</span>
+    </div>
+  `).join('') || `<div class="mut" style="padding:18px;text-align:center">No matches.</div>`;
+  window._cmdkFns = items.map(x => x.fn);
+}
+
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openCmdK();
+  } else if (e.key === 'Escape') {
+    closeModal('cmdk-modal');
+    closeModal('new-session-modal');
+    closeModal('new-page-modal');
+  }
+});
+
+// ─── BOOT & BACKGROUND POLL ────────────────────────────────────────────────────
+(async function boot() {
+  parseLocation();
+  render();
+  await refreshAll(false);
+  setInterval(async () => {
+    if (document.hidden) return;
+    const activeSnap = STATE.view === 'session' ? DATA.sessionCache[STATE.sessionId] : null;
+    const anyRunning = DATA.sessions.some(s => s.status === 'running') || (activeSnap && activeSnap.status === 'running');
+    if (STATE.view === 'session' && STATE.sessionId && (anyRunning || !activeSnap)) {
+      await loadSessionSnapshot(STATE.sessionId).catch(() => {});
+      await loadCatalogAndIndex().catch(() => {});
+      render();
+    } else if ((STATE.view === 'overview' || STATE.view === 'sessions') && anyRunning) {
+      await loadCatalogAndIndex().catch(() => {});
+      render();
+    }
+  }, 3000);
+})();
+</script>
+</body>
+</html>

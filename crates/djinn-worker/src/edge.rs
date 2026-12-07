@@ -16,10 +16,7 @@ use crate::slack::{
     SlackEnvelope, ct_eq, header_ci, hex_encode, hmac_sha256, strip_leading_mention,
     verify_slack_request,
 };
-use crate::ui::{
-    percent_encode_path, render_agents, render_index, render_login, render_memories, render_pages,
-    render_session, render_skills,
-};
+use crate::ui::{UI_HTML, percent_encode_path, render_login};
 
 const AUTH_COOKIE_NAME: &str = "djinn_auth";
 const AUTH_COOKIE_CONTEXT: &[u8] = b"djinn-ui-cookie-v1";
@@ -30,15 +27,12 @@ enum PendingUi {
     None,
     Index {
         req_id: u64,
-        want_json: bool,
     },
     Session {
         req_id: u64,
-        want_json: bool,
     },
     CatalogList {
         req_id: u64,
-        want_json: bool,
     },
     CatalogWrite {
         req_id: u64,
@@ -166,13 +160,45 @@ fn handle_authed_http(
                 handle_api_message(&req, worker, Some(new_id), ctx),
             )
         }
-        ("GET", "/") | ("GET", "/sessions") => {
-            state.pending = PendingUi::Index {
-                req_id: req.id,
-                want_json,
-            };
+        ("GET", "/api/sessions") => {
+            state.pending = PendingUi::Index { req_id: req.id };
             let target = ObjectKey::new(worker, INDEX_CLASS, INDEX_ID);
             let payload = serde_json::to_vec(&IndexQuery::List).unwrap_or_default();
+            (
+                state.clone(),
+                vec![Cmd::call_do(1, target, payload, Some(5_000))],
+            )
+        }
+        ("GET", "/") | ("GET", "/sessions") => {
+            if want_json {
+                state.pending = PendingUi::Index { req_id: req.id };
+                let target = ObjectKey::new(worker, INDEX_CLASS, INDEX_ID);
+                let payload = serde_json::to_vec(&IndexQuery::List).unwrap_or_default();
+                (
+                    state.clone(),
+                    vec![Cmd::call_do(1, target, payload, Some(5_000))],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
+        }
+        ("GET", path) if path.starts_with("/api/sessions/") => {
+            let session_id = percent_decode(path.trim_start_matches("/api/sessions/"));
+            if session_id.is_empty() {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "missing session id"),
+                    )],
+                );
+            }
+            state.pending = PendingUi::Session { req_id: req.id };
+            let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
+            let payload = serde_json::to_vec(&SessionQuery::Snapshot).unwrap_or_default();
             (
                 state.clone(),
                 vec![Cmd::call_do(1, target, payload, Some(5_000))],
@@ -189,16 +215,20 @@ fn handle_authed_http(
                     )],
                 );
             }
-            state.pending = PendingUi::Session {
-                req_id: req.id,
-                want_json,
-            };
-            let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
-            let payload = serde_json::to_vec(&SessionQuery::Snapshot).unwrap_or_default();
-            (
-                state.clone(),
-                vec![Cmd::call_do(1, target, payload, Some(5_000))],
-            )
+            if want_json {
+                state.pending = PendingUi::Session { req_id: req.id };
+                let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
+                let payload = serde_json::to_vec(&SessionQuery::Snapshot).unwrap_or_default();
+                (
+                    state.clone(),
+                    vec![Cmd::call_do(1, target, payload, Some(5_000))],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
         }
         ("POST", path) if path.starts_with("/api/sessions/") && path.ends_with("/messages") => {
             let inner = path
@@ -213,14 +243,18 @@ fn handle_authed_http(
 
         // ── Dynamic Agents ──
         ("GET", "/agents") | ("GET", "/api/agents") => {
-            state.pending = PendingUi::CatalogList {
-                req_id: req.id,
-                want_json: want_json || req.path == "/api/agents",
-            };
-            (
-                state.clone(),
-                vec![call_catalog(worker, &CatalogQuery::ListAgents)],
-            )
+            if want_json || req.path == "/api/agents" {
+                state.pending = PendingUi::CatalogList { req_id: req.id };
+                (
+                    state.clone(),
+                    vec![call_catalog(worker, &CatalogQuery::ListAgents)],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
         }
         ("POST", "/api/agents") => {
             let form = is_form_request(&req);
@@ -271,7 +305,7 @@ fn handle_authed_http(
             );
             state.pending = PendingUi::CatalogWrite {
                 req_id: req.id,
-                redirect_to: (!want_json).then(|| "/agents".into()),
+                redirect_to: is_form_request(&req).then(|| "/agents".into()),
             };
             (
                 state.clone(),
@@ -281,14 +315,18 @@ fn handle_authed_http(
 
         // ── Dynamic Skills ──
         ("GET", "/skills") | ("GET", "/api/skills") => {
-            state.pending = PendingUi::CatalogList {
-                req_id: req.id,
-                want_json: want_json || req.path == "/api/skills",
-            };
-            (
-                state.clone(),
-                vec![call_catalog(worker, &CatalogQuery::ListSkills)],
-            )
+            if want_json || req.path == "/api/skills" {
+                state.pending = PendingUi::CatalogList { req_id: req.id };
+                (
+                    state.clone(),
+                    vec![call_catalog(worker, &CatalogQuery::ListSkills)],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
         }
         ("POST", "/api/skills") => {
             let form = is_form_request(&req);
@@ -328,7 +366,7 @@ fn handle_authed_http(
             );
             state.pending = PendingUi::CatalogWrite {
                 req_id: req.id,
-                redirect_to: (!want_json).then(|| "/skills".into()),
+                redirect_to: is_form_request(&req).then(|| "/skills".into()),
             };
             (
                 state.clone(),
@@ -338,15 +376,19 @@ fn handle_authed_http(
 
         // ── Shared Memories ──
         ("GET", "/memories") | ("GET", "/api/memories") => {
-            let scope = req.query.get("scope").cloned();
-            state.pending = PendingUi::CatalogList {
-                req_id: req.id,
-                want_json: want_json || req.path == "/api/memories",
-            };
-            (
-                state.clone(),
-                vec![call_catalog(worker, &CatalogQuery::ListMemories { scope })],
-            )
+            if want_json || req.path == "/api/memories" {
+                let scope = req.query.get("scope").cloned();
+                state.pending = PendingUi::CatalogList { req_id: req.id };
+                (
+                    state.clone(),
+                    vec![call_catalog(worker, &CatalogQuery::ListMemories { scope })],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
         }
         ("POST", "/api/memories") => {
             let form = is_form_request(&req);
@@ -420,14 +462,18 @@ fn handle_authed_http(
 
         // ── Published CAS Pages ──
         ("GET", "/pages") | ("GET", "/api/pages") => {
-            state.pending = PendingUi::CatalogList {
-                req_id: req.id,
-                want_json: want_json || req.path == "/api/pages",
-            };
-            (
-                state.clone(),
-                vec![call_catalog(worker, &CatalogQuery::ListPages)],
-            )
+            if want_json || req.path == "/api/pages" {
+                state.pending = PendingUi::CatalogList { req_id: req.id };
+                (
+                    state.clone(),
+                    vec![call_catalog(worker, &CatalogQuery::ListPages)],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
         }
         ("GET", path) if path.starts_with("/pages/") => {
             let slug = percent_decode(path.trim_start_matches("/pages/"));
@@ -479,7 +525,7 @@ fn handle_authed_http(
             );
             state.pending = PendingUi::CatalogWrite {
                 req_id: req.id,
-                redirect_to: (!want_json).then(|| "/pages".into()),
+                redirect_to: is_form_request(&req).then(|| "/pages".into()),
             };
             (
                 state.clone(),
@@ -759,25 +805,19 @@ fn redirect_303(loc: &str) -> HttpResponse {
 
 fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, Vec<Cmd>) {
     match (state.pending.clone(), result) {
-        (PendingUi::Index { req_id, want_json }, EffectOutput::DoReply { payload }) => {
+        (PendingUi::Index { req_id }, EffectOutput::DoReply { payload }) => {
             let list: Vec<SessionSummary> = serde_json::from_slice(&payload).unwrap_or_default();
-            let resp = if want_json {
-                HttpResponse::json(200, &list)
-            } else {
-                HttpResponse::html(200, render_index(&list))
-            };
-            (state, vec![Cmd::reply_http(req_id, resp)])
+            (
+                state,
+                vec![Cmd::reply_http(req_id, HttpResponse::json(200, &list))],
+            )
         }
-        (PendingUi::Session { req_id, want_json }, EffectOutput::DoReply { payload }) => {
+        (PendingUi::Session { req_id }, EffectOutput::DoReply { payload }) => {
             match serde_json::from_slice::<SessionSnapshot>(&payload) {
-                Ok(snap) => {
-                    let resp = if want_json {
-                        HttpResponse::json(200, &snap)
-                    } else {
-                        HttpResponse::html(200, render_session(&snap))
-                    };
-                    (state, vec![Cmd::reply_http(req_id, resp)])
-                }
+                Ok(snap) => (
+                    state,
+                    vec![Cmd::reply_http(req_id, HttpResponse::json(200, &snap))],
+                ),
                 Err(e) => (
                     state,
                     vec![Cmd::reply_http(
@@ -787,36 +827,12 @@ fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, V
                 ),
             }
         }
-        (PendingUi::CatalogList { req_id, want_json }, EffectOutput::DoReply { payload }) => {
+        (PendingUi::CatalogList { req_id }, EffectOutput::DoReply { payload }) => {
             let resp = match serde_json::from_slice::<CatalogReply>(&payload) {
-                Ok(CatalogReply::Agents(list)) => {
-                    if want_json {
-                        HttpResponse::json(200, &list)
-                    } else {
-                        HttpResponse::html(200, render_agents(&list))
-                    }
-                }
-                Ok(CatalogReply::Skills(list)) => {
-                    if want_json {
-                        HttpResponse::json(200, &list)
-                    } else {
-                        HttpResponse::html(200, render_skills(&list))
-                    }
-                }
-                Ok(CatalogReply::Memories(list)) => {
-                    if want_json {
-                        HttpResponse::json(200, &list)
-                    } else {
-                        HttpResponse::html(200, render_memories(&list))
-                    }
-                }
-                Ok(CatalogReply::Pages(list)) => {
-                    if want_json {
-                        HttpResponse::json(200, &list)
-                    } else {
-                        HttpResponse::html(200, render_pages(&list))
-                    }
-                }
+                Ok(CatalogReply::Agents(list)) => HttpResponse::json(200, &list),
+                Ok(CatalogReply::Skills(list)) => HttpResponse::json(200, &list),
+                Ok(CatalogReply::Memories(list)) => HttpResponse::json(200, &list),
+                Ok(CatalogReply::Pages(list)) => HttpResponse::json(200, &list),
                 Ok(CatalogReply::Err(e)) => HttpResponse::text(500, format!("catalog error: {e}")),
                 Ok(_) => HttpResponse::text(500, "unexpected catalog reply"),
                 Err(e) => HttpResponse::text(500, format!("decode catalog reply: {e}")),
@@ -1143,12 +1159,26 @@ mod tests {
         let cookie_pair = cookie.split(';').next().unwrap().to_string();
 
         let mut req = HttpRequest::get(5, "/");
-        req.headers.insert("cookie".into(), cookie_pair);
+        req.headers.insert("cookie".into(), cookie_pair.clone());
         let cmds = h.send(Msg::Http(req));
+        let spa_resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .expect("expected SPA HTML response");
+        assert_eq!(spa_resp.status, 200);
+        assert!(String::from_utf8_lossy(&spa_resp.body).contains("DJINN"));
+
+        // JSON API endpoint calls Index DO.
+        let mut list_req = HttpRequest::get(6, "/api/sessions");
+        list_req.headers.insert("cookie".into(), cookie_pair);
+        let cmds = h.send(Msg::Http(list_req));
         assert!(cmds.iter().any(|c| matches!(c, Cmd::CallDo { .. })));
 
         // Bearer token works on POST /api/messages.
-        let mut api_req = HttpRequest::post(6, "/api/messages", br#"{"text":"hello"}"#.to_vec());
+        let mut api_req = HttpRequest::post(7, "/api/messages", br#"{"text":"hello"}"#.to_vec());
         api_req
             .headers
             .insert("authorization".into(), "Bearer secret-tok".into());
