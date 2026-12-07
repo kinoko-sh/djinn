@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 
 const MAX_SEEN_EVENTS: usize = 64;
 const DEFAULT_WATCHDOG_MS: u64 = 10 * 60 * 1_000;
-const DEFAULT_ALAKIR_API_URL: &str = "http://127.0.0.1:7400";
 const DEFAULT_HARNESS: &str = "claude";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,21 +39,10 @@ struct ActiveRun {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PendingEffect {
-    HydrateContext {
-        run_id: String,
-        prompt: String,
-    },
-    StoreTurnInput {
-        run_id: String,
-    },
-    SpawnJob {
-        run_id: String,
-        input_cas: String,
-        url_idx: usize,
-    },
-    PostSlackReply {
-        run_id: String,
-    },
+    HydrateContext { run_id: String, prompt: String },
+    StoreTurnInput { run_id: String },
+    SpawnJob { run_id: String },
+    PostSlackReply { run_id: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -535,7 +523,7 @@ fn handle_effect_result(
                     if let Some(active) = state.active.as_mut() {
                         active.phase = RunPhase::SpawningJob;
                     }
-                    spawn_runner_job(state, &run_id, &digest, 0, ctx, cmds);
+                    spawn_runner_job(state, &run_id, &digest, ctx, cmds);
                 }
                 EffectOutput::CasErr(e) => {
                     finish_run(
@@ -561,51 +549,18 @@ fn handle_effect_result(
                 }
             }
         }
-        PendingEffect::SpawnJob {
-            run_id,
-            input_cas,
-            url_idx,
-        } => {
+        PendingEffect::SpawnJob { run_id } => {
             if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
                 return;
             }
             match result {
-                EffectOutput::Http { status, .. } if (200..300).contains(&status) => {
+                EffectOutput::JobStarted { job_run_id } => {
+                    ctx.debug(format!("spawned djinn-runner job_run_id={job_run_id}"));
                     if let Some(active) = state.active.as_mut() {
                         active.phase = RunPhase::Running;
                     }
                 }
-                EffectOutput::Http { status, body, .. } => {
-                    let urls = api_urls(ctx);
-                    if status == 503 && url_idx + 1 < urls.len() {
-                        ctx.info(format!(
-                            "api node {url_idx} returned 503, retrying leader failover against node {}",
-                            url_idx + 1
-                        ));
-                        spawn_runner_job(state, &run_id, &input_cas, url_idx + 1, ctx, cmds);
-                        return;
-                    }
-                    let msg = String::from_utf8_lossy(&body);
-                    finish_run(
-                        state,
-                        run_id,
-                        String::new(),
-                        Some(format!("failed to spawn runner job (HTTP {status}): {msg}")),
-                        RunMetrics::default(),
-                        ctx,
-                        cmds,
-                    );
-                }
-                EffectOutput::HttpErr(e) => {
-                    let urls = api_urls(ctx);
-                    if url_idx + 1 < urls.len() {
-                        ctx.info(format!(
-                            "api node {url_idx} errored ({e}), retrying against node {}",
-                            url_idx + 1
-                        ));
-                        spawn_runner_job(state, &run_id, &input_cas, url_idx + 1, ctx, cmds);
-                        return;
-                    }
+                EffectOutput::JobErr(e) => {
                     finish_run(
                         state,
                         run_id,
@@ -616,7 +571,17 @@ fn handle_effect_result(
                         cmds,
                     );
                 }
-                _ => {}
+                other => {
+                    finish_run(
+                        state,
+                        run_id,
+                        String::new(),
+                        Some(format!("unexpected run-job effect result: {other:?}")),
+                        RunMetrics::default(),
+                        ctx,
+                        cmds,
+                    );
+                }
             }
         }
         PendingEffect::PostSlackReply { run_id } => {
@@ -634,32 +599,14 @@ fn handle_effect_result(
     }
 }
 
-fn api_urls(ctx: &Ctx) -> Vec<String> {
-    let raw = ctx.env("ALAKIR_API_URL").unwrap_or(DEFAULT_ALAKIR_API_URL);
-    let urls: Vec<String> = raw
-        .split(',')
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if urls.is_empty() {
-        vec![DEFAULT_ALAKIR_API_URL.to_string()]
-    } else {
-        urls
-    }
-}
-
 fn spawn_runner_job(
     state: &mut SessionState,
     run_id: &str,
     input_cas: &str,
-    url_idx: usize,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
-    let urls = api_urls(ctx);
-    let api_base = &urls[url_idx.min(urls.len() - 1)];
     let job_name = ctx.env("DJINN_RUNNER_JOB").unwrap_or(RUNNER_JOB_NAME);
-    let url = format!("{api_base}/v1/jobs/run/{job_name}");
 
     let mut env = BTreeMap::new();
     env.insert("INPUT_CAS".to_string(), input_cas.to_string());
@@ -667,29 +614,10 @@ fn spawn_runner_job(
     env.insert("WORKER_NAME".to_string(), worker_name(ctx));
     env.insert("RUN_ID".to_string(), run_id.to_string());
 
-    let body = serde_json::to_vec(&serde_json::json!({ "env": env })).unwrap_or_default();
-    let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_string(), "application/json".to_string());
-    if let Some(tok) = ctx.env("ALAKIR_API_TOKEN")
-        && !tok.is_empty()
-    {
-        headers.insert("authorization".to_string(), format!("Bearer {tok}"));
-    }
-
     let eff_id = state.alloc_effect(PendingEffect::SpawnJob {
         run_id: run_id.to_string(),
-        input_cas: input_cas.to_string(),
-        url_idx,
     });
-    cmds.push(Cmd::HttpFetch {
-        id: eff_id,
-        method: "POST".into(),
-        url,
-        headers,
-        body,
-        timeout_ms: Some(15_000),
-        detached: false,
-    });
+    cmds.push(Cmd::run_job(eff_id, job_name, env));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -975,7 +903,7 @@ mod tests {
         }));
         assert!(dup.is_empty());
 
-        // 2. CAS put succeeds -> spawns runner job via POST /v1/jobs/run/djinn-runner.
+        // 2. CAS put succeeds -> spawns runner job via first-class Cmd::RunJob.
         let cmds = h.send(Msg::EffectResult {
             id: cas_eff_id,
             result: EffectOutput::CasPutOk {
@@ -985,22 +913,17 @@ mod tests {
         let spawn_eff_id = cmds
             .iter()
             .find_map(|c| match c {
-                Cmd::HttpFetch { id, url, body, .. } => {
-                    assert!(url.ends_with("/v1/jobs/run/djinn-runner"));
-                    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
-                    assert_eq!(v["env"]["INPUT_CAS"], "sha256:aaa");
+                Cmd::RunJob { id, job, env } => {
+                    assert_eq!(job, "djinn-runner");
+                    assert_eq!(env.get("INPUT_CAS").map(String::as_str), Some("sha256:aaa"));
                     Some(*id)
                 }
                 _ => None,
             })
-            .expect("expected job spawn HttpFetch");
+            .expect("expected Cmd::RunJob");
         h.send(Msg::EffectResult {
             id: spawn_eff_id,
-            result: EffectOutput::Http {
-                status: 200,
-                headers: BTreeMap::new(),
-                body: b"{}".to_vec(),
-            },
+            result: EffectOutput::JobStarted { job_run_id: 7 },
         });
 
         // 3. Two messages arrive while Running -> queued.
@@ -1101,12 +1024,8 @@ mod tests {
     }
 
     #[test]
-    fn spawn_job_fails_over_on_503_not_leader() {
+    fn spawn_job_error_unblocks_session() {
         let mut h = test_harness();
-        h.env.insert(
-            "ALAKIR_API_URL".into(),
-            "http://127.0.0.1:7400,http://10.20.1.10:7400".into(),
-        );
         let cmds = h.send(cast_msg(&SessionMsg::UserMessage {
             event_id: "Ev1".into(),
             channel: "C1".into(),
@@ -1134,33 +1053,23 @@ mod tests {
                 digest: "sha256:aaa".into(),
             },
         });
-        let (eff1, url1) = cmds
+        let eff1 = cmds
             .iter()
             .find_map(|c| match c {
-                Cmd::HttpFetch { id, url, .. } => Some((*id, url.clone())),
+                Cmd::RunJob { id, job, .. } => {
+                    assert_eq!(job, "djinn-runner");
+                    Some(*id)
+                }
                 _ => None,
             })
             .unwrap();
-        assert_eq!(url1, "http://127.0.0.1:7400/v1/jobs/run/djinn-runner");
 
-        // Follower returns 503 not leader -> retries against next node.
-        let cmds = h.send(Msg::EffectResult {
+        h.send(Msg::EffectResult {
             id: eff1,
-            result: EffectOutput::Http {
-                status: 503,
-                headers: BTreeMap::new(),
-                body: br#"{"error":"not leader"}"#.to_vec(),
-            },
+            result: EffectOutput::JobErr("capability denied".into()),
         });
-        assert_eq!(h.state.status(), SessionStatus::Running);
-        let url2 = cmds
-            .iter()
-            .find_map(|c| match c {
-                Cmd::HttpFetch { url, .. } => Some(url.clone()),
-                _ => None,
-            })
-            .expect("expected failover HttpFetch");
-        assert_eq!(url2, "http://10.20.1.10:7400/v1/jobs/run/djinn-runner");
+        assert_eq!(h.state.status(), SessionStatus::Idle);
+        assert_eq!(h.state.turns.last().unwrap().role, TurnRole::Error);
     }
 
     #[test]
