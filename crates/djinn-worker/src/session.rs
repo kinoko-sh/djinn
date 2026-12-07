@@ -3,21 +3,23 @@
 //! Pure Elm state machine:
 //! - Deduplicates Slack `event_id`s.
 //! - Runs one turn at a time; queues incoming messages while `Running` and coalesces them next.
-//! - Stores `TurnInput` in CAS, triggers `POST /v1/jobs/run/djinn-runner`, sets watchdog alarm.
+//! - Stores `TurnInput` in CAS, triggers logical job `"runner"`, sets watchdog alarm.
 //! - On `JobDone`, updates `claude_session_id` + `session_cas`, replies in Slack thread, drains queue.
 
 use std::collections::BTreeMap;
 
 use alakir_sdk::{
-    Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx,
+    CasPutResult, Ctx, DoResult, ElmActor, ElmCmd, HttpReply, HttpRequest, HttpResponse,
+    HttpResult, JobResult, Msg, Reply, ViewCtx, actor,
 };
 use djinn_proto::{
-    AttachmentBlob, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID,
-    IndexMsg, PendingQuestion, QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery,
-    SessionSnapshot, SessionStatus, SessionSummary, SlackAttachmentRef, Turn, TurnContext,
-    TurnInput, TurnRole, WORKER_NAME_DEFAULT,
+    AttachmentBlob, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_ID, IndexMsg, PendingQuestion,
+    QueuedMessage, SessionMsg, SessionQuery, SessionSnapshot, SessionStatus, SessionSummary,
+    SlackAttachmentRef, Turn, TurnContext, TurnInput, TurnRole,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::{Catalog, Index, Session};
 
 const MAX_SEEN_EVENTS: usize = 64;
 const DEFAULT_WATCHDOG_MS: u64 = 10 * 60 * 1_000;
@@ -38,41 +40,6 @@ struct ActiveRun {
     phase: RunPhase,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum PendingEffect {
-    HydrateContext {
-        run_id: String,
-        prompt: String,
-        #[serde(default)]
-        attachments: Vec<SlackAttachmentRef>,
-    },
-    FetchAttachment {
-        run_id: String,
-        prompt: String,
-        turn_ctx: TurnContext,
-        current: SlackAttachmentRef,
-        remaining: Vec<SlackAttachmentRef>,
-        collected: Vec<AttachmentBlob>,
-    },
-    StoreAttachment {
-        run_id: String,
-        prompt: String,
-        turn_ctx: TurnContext,
-        current: SlackAttachmentRef,
-        remaining: Vec<SlackAttachmentRef>,
-        collected: Vec<AttachmentBlob>,
-    },
-    StoreTurnInput {
-        run_id: String,
-    },
-    SpawnJob {
-        run_id: String,
-    },
-    PostSlackReply {
-        run_id: String,
-    },
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionState {
     pub id: String,
@@ -85,8 +52,6 @@ pub struct SessionState {
     pub queue: Vec<QueuedMessage>,
     pub turns: Vec<Turn>,
     seen_events: Vec<String>,
-    next_effect_id: u64,
-    pending_effects: BTreeMap<u64, PendingEffect>,
     pub updated_at_ms: u64,
     #[serde(default)]
     pub total_cost_micro_usd: u64,
@@ -111,13 +76,6 @@ impl SessionState {
         } else {
             SessionStatus::Idle
         }
-    }
-
-    fn alloc_effect(&mut self, eff: PendingEffect) -> u64 {
-        self.next_effect_id = self.next_effect_id.wrapping_add(1).max(1);
-        let id = self.next_effect_id;
-        self.pending_effects.insert(id, eff);
-        id
     }
 
     pub fn summary(&self) -> SessionSummary {
@@ -165,157 +123,180 @@ impl SessionState {
     }
 }
 
+#[derive(Msg)]
+pub enum SessionActorMsg {
+    #[cast]
+    Cast(SessionMsg),
+    #[call]
+    Call(SessionQuery, Reply<SessionSnapshot>),
+    #[alarm]
+    Alarm { tag: String },
+    #[http_fallback]
+    Http(HttpReply),
+    #[effect]
+    HydratedContext {
+        run_id: String,
+        prompt: String,
+        attachments: Vec<SlackAttachmentRef>,
+        res: DoResult<CatalogReply>,
+    },
+    #[effect]
+    FetchedAttachment {
+        run_id: String,
+        prompt: String,
+        turn_ctx: TurnContext,
+        current: SlackAttachmentRef,
+        remaining: Vec<SlackAttachmentRef>,
+        collected: Vec<AttachmentBlob>,
+        res: HttpResult,
+    },
+    #[effect]
+    StoredAttachment {
+        run_id: String,
+        prompt: String,
+        turn_ctx: TurnContext,
+        current: SlackAttachmentRef,
+        remaining: Vec<SlackAttachmentRef>,
+        collected: Vec<AttachmentBlob>,
+        res: CasPutResult,
+    },
+    #[effect]
+    StoredTurnInput { run_id: String, res: CasPutResult },
+    #[effect]
+    SpawnedJob { run_id: String, res: JobResult },
+    #[effect]
+    PostedSlackReply { run_id: String, res: HttpResult },
+}
+
 pub struct SessionActor;
 
-impl Actor for SessionActor {
+#[actor]
+impl ElmActor for SessionActor {
     type State = SessionState;
+    type Msg = SessionActorMsg;
 
-    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
+    fn update(
+        mut state: Self::State,
+        msg: Self::Msg,
+        ctx: &mut Ctx,
+    ) -> (Self::State, ElmCmd<Self::Msg>) {
         if state.id.is_empty()
             && let Some(key) = ctx.self_key()
         {
             state.id = key.id.clone();
         }
 
-        let mut cmds = Vec::new();
-        match msg {
-            Msg::Cast { payload, .. } | Msg::Actor { payload, .. } => {
-                match serde_json::from_slice::<SessionMsg>(&payload) {
-                    Ok(SessionMsg::UserMessage {
-                        event_id,
-                        channel,
-                        thread_ts,
-                        message_ts,
-                        user,
-                        text,
-                        reply_to_slack,
-                        only_if_active,
-                        agent_name,
-                        parent_session_id,
-                        inline_soul_md,
-                        attachments,
-                    }) => {
-                        if let Some(p) = parent_session_id.filter(|s| !s.is_empty()) {
-                            state.parent_session_id = Some(p);
-                        }
-                        if let Some(soul) = inline_soul_md.filter(|s| !s.trim().is_empty()) {
-                            state.inline_soul_md = Some(soul);
-                        }
-                        handle_user_message(
-                            &mut state,
-                            event_id,
-                            channel,
-                            thread_ts,
-                            message_ts,
-                            user,
-                            text,
-                            reply_to_slack,
-                            only_if_active,
-                            agent_name,
-                            attachments,
-                            ctx,
-                            &mut cmds,
-                        );
-                    }
-                    Ok(SessionMsg::Progress { run_id, text }) => {
-                        handle_progress(&mut state, run_id, text, ctx, &mut cmds);
-                    }
-                    Ok(SessionMsg::AskOptions {
-                        run_id,
-                        question,
-                        options,
-                    }) => {
-                        handle_ask_options(&mut state, run_id, question, options, ctx, &mut cmds);
-                    }
-                    Ok(SessionMsg::Cancel { reason }) => {
-                        handle_cancel(&mut state, reason, ctx, &mut cmds);
-                    }
-                    Ok(SessionMsg::RegisterChild { child_id }) => {
-                        if !child_id.is_empty() && !state.children.contains(&child_id) {
-                            state.children.push(child_id);
-                            state.updated_at_ms = ctx.now_ms();
-                            emit_index_upsert(&state, ctx, &mut cmds);
-                        }
-                    }
-                    Ok(SessionMsg::ChildDone {
-                        child_id,
-                        agent_name,
-                        reply,
-                        error,
-                    }) => {
-                        let label = agent_name.unwrap_or_else(|| "sub-agent".into());
-                        let body = match error {
-                            Some(e) => {
-                                format!("[Sub-agent {child_id} ({label}) failed]\nError: {e}")
-                            }
-                            None => format!("[Sub-agent {child_id} ({label}) finished]\n{reply}"),
-                        };
-                        let ch = state.channel.clone();
-                        let ts = state.thread_ts.clone();
-                        let to_slack = state.reply_to_slack;
-                        handle_user_message(
-                            &mut state,
-                            format!("child-done:{child_id}:{}", ctx.now_ms()),
-                            ch,
-                            ts,
-                            None,
-                            format!("sub-agent:{label}"),
-                            body,
-                            to_slack,
-                            false,
-                            None,
-                            Vec::new(),
-                            ctx,
-                            &mut cmds,
-                        );
-                    }
-                    Ok(SessionMsg::JobDone {
-                        run_id,
-                        reply,
-                        claude_session_id,
-                        session_cas,
-                        error,
-                        cost_micro_usd,
-                        num_turns,
-                        duration_ms,
-                    }) => {
-                        handle_job_done(
-                            &mut state,
-                            run_id,
-                            reply,
-                            claude_session_id,
-                            session_cas,
-                            error,
-                            RunMetrics {
-                                cost_micro_usd,
-                                num_turns,
-                                duration_ms,
-                            },
-                            ctx,
-                            &mut cmds,
-                        );
-                    }
-                    Err(e) => {
-                        ctx.warn(format!("session ignoring invalid cast payload: {e}"));
-                    }
+        let cmd = match msg {
+            SessionActorMsg::Cast(SessionMsg::UserMessage {
+                event_id,
+                channel,
+                thread_ts,
+                message_ts,
+                user,
+                text,
+                reply_to_slack,
+                only_if_active,
+                agent_name,
+                parent_session_id,
+                inline_soul_md,
+                attachments,
+            }) => {
+                if let Some(p) = parent_session_id.filter(|s| !s.is_empty()) {
+                    state.parent_session_id = Some(p);
+                }
+                if let Some(soul) = inline_soul_md.filter(|s| !s.trim().is_empty()) {
+                    state.inline_soul_md = Some(soul);
+                }
+                handle_user_message(
+                    &mut state,
+                    event_id,
+                    channel,
+                    thread_ts,
+                    message_ts,
+                    user,
+                    text,
+                    reply_to_slack,
+                    only_if_active,
+                    agent_name,
+                    attachments,
+                    ctx,
+                )
+            }
+            SessionActorMsg::Cast(SessionMsg::Progress { run_id, text }) => {
+                handle_progress(&mut state, run_id, text, ctx)
+            }
+            SessionActorMsg::Cast(SessionMsg::AskOptions {
+                run_id,
+                question,
+                options,
+            }) => handle_ask_options(&mut state, run_id, question, options, ctx),
+            SessionActorMsg::Cast(SessionMsg::Cancel { reason }) => {
+                handle_cancel(&mut state, reason, ctx)
+            }
+            SessionActorMsg::Cast(SessionMsg::RegisterChild { child_id }) => {
+                if !child_id.is_empty() && !state.children.contains(&child_id) {
+                    state.children.push(child_id);
+                    state.updated_at_ms = ctx.now_ms();
+                    emit_index_upsert(&state, ctx)
+                } else {
+                    ElmCmd::none()
                 }
             }
-            Msg::Call {
-                call_id, payload, ..
-            } => {
-                let query = serde_json::from_slice::<SessionQuery>(&payload)
-                    .unwrap_or(SessionQuery::Snapshot);
-                match query {
-                    SessionQuery::Snapshot => {
-                        let bytes = serde_json::to_vec(&state.snapshot()).unwrap_or_default();
-                        cmds.push(Cmd::reply_call(call_id, bytes));
-                    }
-                }
+            SessionActorMsg::Cast(SessionMsg::ChildDone {
+                child_id,
+                agent_name,
+                reply,
+                error,
+            }) => {
+                let label = agent_name.unwrap_or_else(|| "sub-agent".into());
+                let body = match error {
+                    Some(e) => format!("[Sub-agent {child_id} ({label}) failed]\nError: {e}"),
+                    None => format!("[Sub-agent {child_id} ({label}) finished]\n{reply}"),
+                };
+                let ch = state.channel.clone();
+                let ts = state.thread_ts.clone();
+                let to_slack = state.reply_to_slack;
+                handle_user_message(
+                    &mut state,
+                    format!("child-done:{child_id}:{}", ctx.now_ms()),
+                    ch,
+                    ts,
+                    None,
+                    format!("sub-agent:{label}"),
+                    body,
+                    to_slack,
+                    false,
+                    None,
+                    Vec::new(),
+                    ctx,
+                )
             }
-            Msg::EffectResult { id, result } => {
-                handle_effect_result(&mut state, id, result, ctx, &mut cmds);
-            }
-            Msg::Alarm { tag, .. } => {
+            SessionActorMsg::Cast(SessionMsg::JobDone {
+                run_id,
+                reply,
+                claude_session_id,
+                session_cas,
+                error,
+                cost_micro_usd,
+                num_turns,
+                duration_ms,
+            }) => handle_job_done(
+                &mut state,
+                run_id,
+                reply,
+                claude_session_id,
+                session_cas,
+                error,
+                RunMetrics {
+                    cost_micro_usd,
+                    num_turns,
+                    duration_ms,
+                },
+                ctx,
+            ),
+            SessionActorMsg::Call(SessionQuery::Snapshot, reply) => reply.send(&state.snapshot()),
+            SessionActorMsg::Http(reply) => reply.json(200, &state.snapshot()),
+            SessionActorMsg::Alarm { tag } => {
                 if let Some(run_id) = tag.strip_prefix("watchdog:")
                     && state.active.as_ref().is_some_and(|a| a.run_id == run_id)
                 {
@@ -330,18 +311,158 @@ impl Actor for SessionActor {
                         Some("agent job timed out".to_string()),
                         RunMetrics::default(),
                         ctx,
-                        &mut cmds,
-                    );
+                    )
+                } else {
+                    ElmCmd::none()
                 }
             }
-            Msg::Http(req) => {
-                cmds.push(Cmd::reply_http(
-                    req.id,
-                    HttpResponse::json(200, &state.snapshot()),
-                ));
+            SessionActorMsg::HydratedContext {
+                run_id,
+                prompt,
+                attachments,
+                res,
+            } => {
+                if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                    return (state, ElmCmd::none());
+                }
+                let turn_ctx = match res {
+                    Ok(CatalogReply::TurnContext(tc)) => tc,
+                    Ok(CatalogReply::Err(e)) => {
+                        ctx.warn(format!("catalog hydrate error (continuing empty): {e}"));
+                        TurnContext::default()
+                    }
+                    Err(e) => {
+                        ctx.warn(format!("catalog call failed (continuing empty): {e}"));
+                        TurnContext::default()
+                    }
+                    _ => TurnContext::default(),
+                };
+                advance_attachments(
+                    &mut state,
+                    run_id,
+                    prompt,
+                    turn_ctx,
+                    attachments,
+                    Vec::new(),
+                    ctx,
+                )
             }
-        }
-        (state, cmds)
+            SessionActorMsg::FetchedAttachment {
+                run_id,
+                prompt,
+                turn_ctx,
+                current,
+                remaining,
+                collected,
+                res,
+            } => {
+                if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                    return (state, ElmCmd::none());
+                }
+                match res {
+                    Ok(resp) if (200..300).contains(&resp.status) && !resp.body.is_empty() => ctx
+                        .cas_put(resp.body)
+                        .then(SessionActorMsg::on_stored_attachment(
+                            run_id, prompt, turn_ctx, current, remaining, collected,
+                        )),
+                    other => {
+                        ctx.warn(format!(
+                            "slack attachment '{}' fetch failed (skipping): {other:?}",
+                            current.name
+                        ));
+                        advance_attachments(
+                            &mut state, run_id, prompt, turn_ctx, remaining, collected, ctx,
+                        )
+                    }
+                }
+            }
+            SessionActorMsg::StoredAttachment {
+                run_id,
+                prompt,
+                turn_ctx,
+                current,
+                remaining,
+                mut collected,
+                res,
+            } => {
+                if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                    return (state, ElmCmd::none());
+                }
+                match res {
+                    Ok(digest) => collected.push(AttachmentBlob {
+                        name: current.name,
+                        mimetype: current.mimetype,
+                        cas_digest: digest.0,
+                    }),
+                    Err(e) => ctx.warn(format!(
+                        "slack attachment '{}' CAS put failed (skipping): {e}",
+                        current.name
+                    )),
+                }
+                advance_attachments(
+                    &mut state, run_id, prompt, turn_ctx, remaining, collected, ctx,
+                )
+            }
+            SessionActorMsg::StoredTurnInput { run_id, res } => {
+                if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                    return (state, ElmCmd::none());
+                }
+                match res {
+                    Ok(digest) => {
+                        if let Some(active) = state.active.as_mut() {
+                            active.phase = RunPhase::SpawningJob;
+                        }
+                        spawn_runner_job(&state, &run_id, &digest.0, ctx)
+                    }
+                    Err(e) => finish_run(
+                        &mut state,
+                        run_id,
+                        String::new(),
+                        Some(format!("failed to store turn input in CAS: {e}")),
+                        RunMetrics::default(),
+                        ctx,
+                    ),
+                }
+            }
+            SessionActorMsg::SpawnedJob { run_id, res } => {
+                if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                    return (state, ElmCmd::none());
+                }
+                match res {
+                    Ok(started) => {
+                        ctx.debug(format!(
+                            "spawned djinn-runner job_run_id={}",
+                            started.job_run_id
+                        ));
+                        if let Some(active) = state.active.as_mut() {
+                            active.phase = RunPhase::Running;
+                        }
+                        ElmCmd::none()
+                    }
+                    Err(e) => finish_run(
+                        &mut state,
+                        run_id,
+                        String::new(),
+                        Some(format!("failed to spawn runner job: {e}")),
+                        RunMetrics::default(),
+                        ctx,
+                    ),
+                }
+            }
+            SessionActorMsg::PostedSlackReply { run_id, res } => {
+                match res {
+                    Ok(resp) if !(200..300).contains(&resp.status) => ctx.warn(format!(
+                        "slack postMessage failed for run {run_id} ({}): {}",
+                        resp.status,
+                        resp.text()
+                    )),
+                    Err(e) => ctx.warn(format!("slack postMessage error for run {run_id}: {e}")),
+                    _ => {}
+                }
+                ElmCmd::none()
+            }
+        };
+        (state, cmd)
     }
 
     fn view(state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
@@ -385,17 +506,16 @@ fn handle_user_message(
     agent_name: Option<String>,
     attachments: Vec<SlackAttachmentRef>,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     if only_if_active && state.turns.is_empty() && state.active.is_none() {
         ctx.debug("ignoring untagged channel thread reply for inactive session");
-        return;
+        return ElmCmd::none();
     }
 
     if !event_id.is_empty() {
         if state.seen_events.iter().any(|e| e == &event_id) {
             ctx.debug(format!("deduped event {event_id}"));
-            return;
+            return ElmCmd::none();
         }
         state.seen_events.push(event_id);
         if state.seen_events.len() > MAX_SEEN_EVENTS {
@@ -420,22 +540,33 @@ fn handle_user_message(
 
     let message_ts = message_ts.filter(|s| !s.is_empty());
 
-    // `!stop` or `!cancel` aborts the active run immediately instead of queueing.
     if state.active.is_some()
         && matches!(
             clean_text.trim().to_ascii_lowercase().as_str(),
             "!stop" | "!cancel"
         )
     {
+        let mut out = ElmCmd::none();
         if let Some(ts) = message_ts.as_deref() {
-            post_slack_reaction(state, "reactions.add", ts, "octagonal_sign", ctx, cmds);
+            out.push(post_slack_reaction(
+                state,
+                "reactions.add",
+                ts,
+                "octagonal_sign",
+                ctx,
+            ));
         }
-        handle_cancel(state, Some(format!("Cancelled by {user}")), ctx, cmds);
-        return;
+        out.push(handle_cancel(
+            state,
+            Some(format!("Cancelled by {user}")),
+            ctx,
+        ));
+        return out;
     }
 
+    let mut out = ElmCmd::none();
     if let Some(ts) = message_ts.as_deref() {
-        post_slack_reaction(state, "reactions.add", ts, "eyes", ctx, cmds);
+        out.push(post_slack_reaction(state, "reactions.add", ts, "eyes", ctx));
     }
 
     if state.active.is_some() {
@@ -446,8 +577,8 @@ fn handle_user_message(
             message_ts,
             attachments,
         });
-        emit_index_upsert(state, ctx, cmds);
-        return;
+        out.push(emit_index_upsert(state, ctx));
+        return out;
     }
 
     if let Some(ts) = message_ts {
@@ -463,8 +594,9 @@ fn handle_user_message(
         num_turns: None,
         duration_ms: None,
     });
-    start_turn(state, clean_text, attachments, ctx, cmds);
-    emit_index_upsert(state, ctx, cmds);
+    out.push(start_turn(state, clean_text, attachments, ctx));
+    out.push(emit_index_upsert(state, ctx));
+    out
 }
 
 fn start_turn(
@@ -472,8 +604,7 @@ fn start_turn(
     prompt: String,
     attachments: Vec<SlackAttachmentRef>,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     let run_id = ctx.uuid_v4();
     state.active = Some(ActiveRun {
         run_id: run_id.clone(),
@@ -486,22 +617,25 @@ fn start_turn(
         .env("DJINN_WATCHDOG_MS")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_WATCHDOG_MS);
-    cmds.push(Cmd::set_alarm(
+
+    let alarm = ElmCmd::set_alarm(
         ctx.now_ms().saturating_add(watchdog_ms),
         watchdog_tag(&run_id),
-    ));
-
-    let target = ObjectKey::new(worker_name(ctx), CATALOG_CLASS, CATALOG_ID);
-    let payload = serde_json::to_vec(&CatalogQuery::HydrateTurn {
-        agent_name: state.agent_name.clone(),
-    })
-    .unwrap_or_default();
-    let eff_id = state.alloc_effect(PendingEffect::HydrateContext {
-        run_id,
-        prompt,
-        attachments,
-    });
-    cmds.push(Cmd::call_do(eff_id, target, payload, Some(5_000)));
+    );
+    let hydrate = ctx
+        .do_call::<Catalog>(
+            CATALOG_ID,
+            &CatalogQuery::HydrateTurn {
+                agent_name: state.agent_name.clone(),
+            },
+        )
+        .timeout_ms(5_000)
+        .then(SessionActorMsg::on_hydrated_context(
+            run_id,
+            prompt,
+            attachments,
+        ));
+    alarm.and(hydrate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,37 +647,21 @@ fn advance_attachments(
     mut remaining: Vec<SlackAttachmentRef>,
     collected: Vec<AttachmentBlob>,
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    let Some(token) = ctx.env("SLACK_BOT_TOKEN").filter(|s| !s.is_empty()) else {
-        store_turn_input(state, run_id, prompt, turn_ctx, collected, ctx, cmds);
-        return;
+) -> ElmCmd<SessionActorMsg> {
+    let Some(token) = ctx.secret("SLACK_BOT_TOKEN").filter(|s| !s.is_empty()) else {
+        return store_turn_input(state, run_id, prompt, turn_ctx, collected, ctx);
     };
     if remaining.is_empty() {
-        store_turn_input(state, run_id, prompt, turn_ctx, collected, ctx, cmds);
-        return;
+        return store_turn_input(state, run_id, prompt, turn_ctx, collected, ctx);
     }
     let current = remaining.remove(0);
     let url = current.url.clone();
-    let mut headers = BTreeMap::new();
-    headers.insert("authorization".to_string(), format!("Bearer {token}"));
-    let eff_id = state.alloc_effect(PendingEffect::FetchAttachment {
-        run_id,
-        prompt,
-        turn_ctx,
-        current,
-        remaining,
-        collected,
-    });
-    cmds.push(Cmd::HttpFetch {
-        id: eff_id,
-        method: "GET".into(),
-        url,
-        headers,
-        body: Vec::new(),
-        timeout_ms: Some(15_000),
-        detached: false,
-    });
+    ctx.http_get(url)
+        .header("authorization", format!("Bearer {token}"))
+        .timeout_ms(15_000)
+        .then(SessionActorMsg::on_fetched_attachment(
+            run_id, prompt, turn_ctx, current, remaining, collected,
+        ))
 }
 
 fn store_turn_input(
@@ -553,8 +671,7 @@ fn store_turn_input(
     turn_ctx: TurnContext,
     attachments: Vec<AttachmentBlob>,
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     let default_harness = ctx
         .env("DJINN_HARNESS")
         .unwrap_or(DEFAULT_HARNESS)
@@ -592,7 +709,7 @@ fn store_turn_input(
     let input = TurnInput {
         run_id: run_id.clone(),
         session_id: state.id.clone(),
-        worker_name: worker_name(ctx),
+        worker_name: ctx.worker().to_string(),
         prompt,
         harness,
         claude_session_id: state.claude_session_id.clone(),
@@ -607,227 +724,25 @@ fn store_turn_input(
     if let Some(active) = state.active.as_mut() {
         active.phase = RunPhase::StoringInput;
     }
-    let eff_id = state.alloc_effect(PendingEffect::StoreTurnInput { run_id });
-    cmds.push(Cmd::cas_put(eff_id, input_bytes));
-}
-
-fn handle_effect_result(
-    state: &mut SessionState,
-    id: u64,
-    result: EffectOutput,
-    ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    let Some(pending) = state.pending_effects.remove(&id) else {
-        return;
-    };
-    match pending {
-        PendingEffect::HydrateContext {
-            run_id,
-            prompt,
-            attachments,
-        } => {
-            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-                return;
-            }
-            let turn_ctx = match result {
-                EffectOutput::DoReply { payload } => {
-                    match serde_json::from_slice::<CatalogReply>(&payload) {
-                        Ok(CatalogReply::TurnContext(tc)) => tc,
-                        Ok(CatalogReply::Err(e)) => {
-                            ctx.warn(format!("catalog hydrate error (continuing empty): {e}"));
-                            TurnContext::default()
-                        }
-                        _ => TurnContext::default(),
-                    }
-                }
-                EffectOutput::DoErr(e) => {
-                    ctx.warn(format!("catalog call failed (continuing empty): {e}"));
-                    TurnContext::default()
-                }
-                _ => TurnContext::default(),
-            };
-            advance_attachments(
-                state,
-                run_id,
-                prompt,
-                turn_ctx,
-                attachments,
-                Vec::new(),
-                ctx,
-                cmds,
-            );
-        }
-        PendingEffect::FetchAttachment {
-            run_id,
-            prompt,
-            turn_ctx,
-            current,
-            remaining,
-            collected,
-        } => {
-            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-                return;
-            }
-            match result {
-                EffectOutput::Http { status, body, .. }
-                    if (200..300).contains(&status) && !body.is_empty() =>
-                {
-                    let eff_id = state.alloc_effect(PendingEffect::StoreAttachment {
-                        run_id,
-                        prompt,
-                        turn_ctx,
-                        current,
-                        remaining,
-                        collected,
-                    });
-                    cmds.push(Cmd::cas_put(eff_id, body));
-                }
-                other => {
-                    ctx.warn(format!(
-                        "slack attachment '{}' fetch failed (skipping): {other:?}",
-                        current.name
-                    ));
-                    advance_attachments(
-                        state, run_id, prompt, turn_ctx, remaining, collected, ctx, cmds,
-                    );
-                }
-            }
-        }
-        PendingEffect::StoreAttachment {
-            run_id,
-            prompt,
-            turn_ctx,
-            current,
-            remaining,
-            mut collected,
-        } => {
-            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-                return;
-            }
-            match result {
-                EffectOutput::CasPutOk { digest } => {
-                    collected.push(AttachmentBlob {
-                        name: current.name,
-                        mimetype: current.mimetype,
-                        cas_digest: digest,
-                    });
-                }
-                other => {
-                    ctx.warn(format!(
-                        "slack attachment '{}' CAS put failed (skipping): {other:?}",
-                        current.name
-                    ));
-                }
-            }
-            advance_attachments(
-                state, run_id, prompt, turn_ctx, remaining, collected, ctx, cmds,
-            );
-        }
-        PendingEffect::StoreTurnInput { run_id } => {
-            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-                return;
-            }
-            match result {
-                EffectOutput::CasPutOk { digest } => {
-                    if let Some(active) = state.active.as_mut() {
-                        active.phase = RunPhase::SpawningJob;
-                    }
-                    spawn_runner_job(state, &run_id, &digest, ctx, cmds);
-                }
-                EffectOutput::CasErr(e) => {
-                    finish_run(
-                        state,
-                        run_id,
-                        String::new(),
-                        Some(format!("failed to store turn input in CAS: {e}")),
-                        RunMetrics::default(),
-                        ctx,
-                        cmds,
-                    );
-                }
-                other => {
-                    finish_run(
-                        state,
-                        run_id,
-                        String::new(),
-                        Some(format!("unexpected CAS effect result: {other:?}")),
-                        RunMetrics::default(),
-                        ctx,
-                        cmds,
-                    );
-                }
-            }
-        }
-        PendingEffect::SpawnJob { run_id } => {
-            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-                return;
-            }
-            match result {
-                EffectOutput::JobStarted { job_run_id } => {
-                    ctx.debug(format!("spawned djinn-runner job_run_id={job_run_id}"));
-                    if let Some(active) = state.active.as_mut() {
-                        active.phase = RunPhase::Running;
-                    }
-                }
-                EffectOutput::JobErr(e) => {
-                    finish_run(
-                        state,
-                        run_id,
-                        String::new(),
-                        Some(format!("failed to spawn runner job: {e}")),
-                        RunMetrics::default(),
-                        ctx,
-                        cmds,
-                    );
-                }
-                other => {
-                    finish_run(
-                        state,
-                        run_id,
-                        String::new(),
-                        Some(format!("unexpected run-job effect result: {other:?}")),
-                        RunMetrics::default(),
-                        ctx,
-                        cmds,
-                    );
-                }
-            }
-        }
-        PendingEffect::PostSlackReply { run_id } => {
-            if let EffectOutput::Http { status, body, .. } = result {
-                if !(200..300).contains(&status) {
-                    ctx.warn(format!(
-                        "slack postMessage failed for run {run_id} ({status}): {}",
-                        String::from_utf8_lossy(&body)
-                    ));
-                }
-            } else if let EffectOutput::HttpErr(e) = result {
-                ctx.warn(format!("slack postMessage error for run {run_id}: {e}"));
-            }
-        }
-    }
+    ctx.cas_put(input_bytes)
+        .then(SessionActorMsg::on_stored_turn_input(run_id))
 }
 
 fn spawn_runner_job(
-    state: &mut SessionState,
+    state: &SessionState,
     run_id: &str,
     input_cas: &str,
-    ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    let job_name = ctx.env("DJINN_RUNNER_JOB").unwrap_or(RUNNER_JOB_NAME);
-
+    ctx: &Ctx,
+) -> ElmCmd<SessionActorMsg> {
     let mut env = BTreeMap::new();
     env.insert("INPUT_CAS".to_string(), input_cas.to_string());
     env.insert("SESSION_ID".to_string(), state.id.clone());
-    env.insert("WORKER_NAME".to_string(), worker_name(ctx));
+    env.insert("WORKER_NAME".to_string(), ctx.worker().to_string());
     env.insert("RUN_ID".to_string(), run_id.to_string());
 
-    let eff_id = state.alloc_effect(PendingEffect::SpawnJob {
-        run_id: run_id.to_string(),
-    });
-    cmds.push(Cmd::run_job(eff_id, job_name, env));
+    ctx.job("runner")
+        .envs(env)
+        .then(SessionActorMsg::on_spawned_job(run_id.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -840,11 +755,10 @@ fn handle_job_done(
     error: Option<String>,
     metrics: RunMetrics,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
         ctx.debug(format!("ignoring stale JobDone for run {run_id}"));
-        return;
+        return ElmCmd::none();
     }
     if let Some(sid) = claude_session_id
         && !sid.is_empty()
@@ -856,7 +770,7 @@ fn handle_job_done(
     {
         state.session_cas = Some(cas);
     }
-    finish_run(state, run_id, reply, error, metrics, ctx, cmds);
+    finish_run(state, run_id, reply, error, metrics, ctx)
 }
 
 fn handle_progress(
@@ -864,14 +778,10 @@ fn handle_progress(
     run_id: String,
     text: String,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-        return;
+    if trimmed.is_empty() || !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+        return ElmCmd::none();
     }
     state.updated_at_ms = ctx.now_ms();
     state.turns.push(Turn {
@@ -884,8 +794,7 @@ fn handle_progress(
         num_turns: None,
         duration_ms: None,
     });
-    post_slack_message(state, &run_id, trimmed, ctx, cmds);
-    emit_index_upsert(state, ctx, cmds);
+    post_slack_message(state, &run_id, trimmed, ctx).and(emit_index_upsert(state, ctx))
 }
 
 fn handle_ask_options(
@@ -894,8 +803,7 @@ fn handle_ask_options(
     question: String,
     options: Vec<String>,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     let q = question.trim();
     let clean_opts: Vec<String> = options
         .into_iter()
@@ -903,11 +811,11 @@ fn handle_ask_options(
         .filter(|s| !s.is_empty())
         .take(5)
         .collect();
-    if q.is_empty() || clean_opts.len() < 2 {
-        return;
-    }
-    if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
-        return;
+    if q.is_empty()
+        || clean_opts.len() < 2
+        || !state.active.as_ref().is_some_and(|a| a.run_id == run_id)
+    {
+        return ElmCmd::none();
     }
     state.updated_at_ms = ctx.now_ms();
     state.pending_question = Some(PendingQuestion {
@@ -915,19 +823,17 @@ fn handle_ask_options(
         options: clean_opts.clone(),
         asked_at_ms: ctx.now_ms(),
     });
-    post_slack_options(state, &run_id, q, &clean_opts, ctx, cmds);
-    emit_index_upsert(state, ctx, cmds);
+    post_slack_options(state, &run_id, q, &clean_opts, ctx).and(emit_index_upsert(state, ctx))
 }
 
 fn handle_cancel(
     state: &mut SessionState,
     reason: Option<String>,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     state.queue.clear();
     let Some(active) = state.active.clone() else {
-        return;
+        return ElmCmd::none();
     };
     finish_run(
         state,
@@ -936,94 +842,66 @@ fn handle_cancel(
         Some(reason.unwrap_or_else(|| "Cancelled by user".into())),
         RunMetrics::default(),
         ctx,
-        cmds,
-    );
+    )
 }
 
 fn post_slack_message(
-    state: &mut SessionState,
+    state: &SessionState,
     run_id: &str,
     text: &str,
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    if state.reply_to_slack
-        && !state.channel.is_empty()
-        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
-        && !token.is_empty()
-    {
-        let mrkdwn = crate::slack::markdown_to_slack_mrkdwn(text);
-        let chunks = crate::slack::chunk_slack_text(&mrkdwn, crate::slack::SLACK_CHUNK_MAX_CHARS);
-        for chunk in chunks {
-            let body = serde_json::to_vec(&crate::slack::PostMessageBody {
-                channel: &state.channel,
-                thread_ts: &state.thread_ts,
-                text: &chunk,
-            })
-            .unwrap_or_default();
-            let mut headers = BTreeMap::new();
-            headers.insert(
-                "content-type".to_string(),
-                "application/json; charset=utf-8".to_string(),
-            );
-            headers.insert("authorization".to_string(), format!("Bearer {token}"));
-            let eff_id = state.alloc_effect(PendingEffect::PostSlackReply {
-                run_id: run_id.to_string(),
-            });
-            cmds.push(Cmd::HttpFetch {
-                id: eff_id,
-                method: "POST".into(),
-                url: "https://slack.com/api/chat.postMessage".into(),
-                headers,
-                body,
-                timeout_ms: Some(10_000),
-                detached: false,
-            });
-        }
+) -> ElmCmd<SessionActorMsg> {
+    if !state.reply_to_slack || state.channel.is_empty() {
+        return ElmCmd::none();
     }
+    let Some(token) = ctx.secret("SLACK_BOT_TOKEN").filter(|s| !s.is_empty()) else {
+        return ElmCmd::none();
+    };
+    let mrkdwn = crate::slack::markdown_to_slack_mrkdwn(text);
+    let chunks = crate::slack::chunk_slack_text(&mrkdwn, crate::slack::SLACK_CHUNK_MAX_CHARS);
+    chunks
+        .into_iter()
+        .map(|chunk| {
+            ctx.http("POST", "https://slack.com/api/chat.postMessage")
+                .header("content-type", "application/json; charset=utf-8")
+                .header("authorization", format!("Bearer {token}"))
+                .json_body(&crate::slack::PostMessageBody {
+                    channel: &state.channel,
+                    thread_ts: &state.thread_ts,
+                    text: &chunk,
+                })
+                .timeout_ms(10_000)
+                .then(SessionActorMsg::on_posted_slack_reply(run_id.to_string()))
+        })
+        .collect()
 }
 
 fn post_slack_options(
-    state: &mut SessionState,
+    state: &SessionState,
     run_id: &str,
     question: &str,
     options: &[String],
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    if state.reply_to_slack
-        && !state.channel.is_empty()
-        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
-        && !token.is_empty()
-    {
-        let blocks = crate::slack::build_options_blocks(&state.id, question, options);
-        let fallback = crate::slack::markdown_to_slack_mrkdwn(question);
-        let body = serde_json::to_vec(&crate::slack::PostBlocksBody {
+) -> ElmCmd<SessionActorMsg> {
+    if !state.reply_to_slack || state.channel.is_empty() {
+        return ElmCmd::none();
+    }
+    let Some(token) = ctx.secret("SLACK_BOT_TOKEN").filter(|s| !s.is_empty()) else {
+        return ElmCmd::none();
+    };
+    let blocks = crate::slack::build_options_blocks(&state.id, question, options);
+    let fallback = crate::slack::markdown_to_slack_mrkdwn(question);
+    ctx.http("POST", "https://slack.com/api/chat.postMessage")
+        .header("content-type", "application/json; charset=utf-8")
+        .header("authorization", format!("Bearer {token}"))
+        .json_body(&crate::slack::PostBlocksBody {
             channel: &state.channel,
             thread_ts: &state.thread_ts,
             text: &fallback,
             blocks,
         })
-        .unwrap_or_default();
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "content-type".to_string(),
-            "application/json; charset=utf-8".to_string(),
-        );
-        headers.insert("authorization".to_string(), format!("Bearer {token}"));
-        let eff_id = state.alloc_effect(PendingEffect::PostSlackReply {
-            run_id: run_id.to_string(),
-        });
-        cmds.push(Cmd::HttpFetch {
-            id: eff_id,
-            method: "POST".into(),
-            url: "https://slack.com/api/chat.postMessage".into(),
-            headers,
-            body,
-            timeout_ms: Some(10_000),
-            detached: false,
-        });
-    }
+        .timeout_ms(10_000)
+        .then(SessionActorMsg::on_posted_slack_reply(run_id.to_string()))
 }
 
 fn post_slack_reaction(
@@ -1032,36 +910,23 @@ fn post_slack_reaction(
     timestamp: &str,
     emoji: &str,
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    if state.reply_to_slack
-        && !state.channel.is_empty()
-        && !timestamp.is_empty()
-        && let Some(token) = ctx.env("SLACK_BOT_TOKEN")
-        && !token.is_empty()
-    {
-        let body = serde_json::to_vec(&crate::slack::ReactionBody {
+) -> ElmCmd<SessionActorMsg> {
+    if !state.reply_to_slack || state.channel.is_empty() || timestamp.is_empty() {
+        return ElmCmd::none();
+    }
+    let Some(token) = ctx.secret("SLACK_BOT_TOKEN").filter(|s| !s.is_empty()) else {
+        return ElmCmd::none();
+    };
+    ctx.http("POST", format!("https://slack.com/api/{method}"))
+        .header("content-type", "application/json; charset=utf-8")
+        .header("authorization", format!("Bearer {token}"))
+        .json_body(&crate::slack::ReactionBody {
             channel: &state.channel,
             timestamp,
             name: emoji,
         })
-        .unwrap_or_default();
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            "content-type".to_string(),
-            "application/json; charset=utf-8".to_string(),
-        );
-        headers.insert("authorization".to_string(), format!("Bearer {token}"));
-        cmds.push(Cmd::HttpFetch {
-            id: 0,
-            method: "POST".into(),
-            url: format!("https://slack.com/api/{method}"),
-            headers,
-            body,
-            timeout_ms: Some(5_000),
-            detached: true,
-        });
-    }
+        .timeout_ms(5_000)
+        .detached()
 }
 
 fn finish_run(
@@ -1071,14 +936,13 @@ fn finish_run(
     error: Option<String>,
     metrics: RunMetrics,
     ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
+) -> ElmCmd<SessionActorMsg> {
     state.active = None;
     state.updated_at_ms = ctx.now_ms();
     if let Some(cost) = metrics.cost_micro_usd {
         state.total_cost_micro_usd = state.total_cost_micro_usd.saturating_add(cost);
     }
-    cmds.push(Cmd::cancel_alarm(watchdog_tag(&run_id)));
+    let mut out = ElmCmd::cancel_alarm(watchdog_tag(&run_id));
 
     let (role, text_out) = match &error {
         Some(err) => (TurnRole::Error, format!("Error: {err}")),
@@ -1097,8 +961,7 @@ fn finish_run(
             num_turns: metrics.num_turns,
             duration_ms: metrics.duration_ms,
         });
-
-        post_slack_message(state, &run_id, &text_out, ctx, cmds);
+        out.push(post_slack_message(state, &run_id, &text_out, ctx));
     }
 
     let done_emoji = if error.is_some() {
@@ -1107,24 +970,34 @@ fn finish_run(
         "white_check_mark"
     };
     for ts in std::mem::take(&mut state.active_message_ts) {
-        post_slack_reaction(state, "reactions.remove", &ts, "eyes", ctx, cmds);
-        post_slack_reaction(state, "reactions.add", &ts, done_emoji, ctx, cmds);
+        out.push(post_slack_reaction(
+            state,
+            "reactions.remove",
+            &ts,
+            "eyes",
+            ctx,
+        ));
+        out.push(post_slack_reaction(
+            state,
+            "reactions.add",
+            &ts,
+            done_emoji,
+            ctx,
+        ));
     }
 
-    // If this is a sub-agent session, notify the parent Session DO so it can synthesize results.
     if let Some(parent_id) = state.parent_session_id.clone() {
-        let target = ObjectKey::new(worker_name(ctx), djinn_proto::SESSION_CLASS, parent_id);
-        let payload = serde_json::to_vec(&SessionMsg::ChildDone {
-            child_id: state.id.clone(),
-            agent_name: state.agent_name.clone(),
-            reply,
-            error,
-        })
-        .unwrap_or_default();
-        cmds.push(Cmd::cast_do(target, payload));
+        out.push(ctx.do_cast::<Session, _>(
+            parent_id,
+            &SessionMsg::ChildDone {
+                child_id: state.id.clone(),
+                agent_name: state.agent_name.clone(),
+                reply,
+                error,
+            },
+        ));
     }
 
-    // Drain any queued messages into a single coalesced follow-up turn.
     if !state.queue.is_empty() {
         let queued = std::mem::take(&mut state.queue);
         let mut prompt_parts = Vec::with_capacity(queued.len());
@@ -1147,23 +1020,15 @@ fn finish_run(
             });
         }
         let coalesced = prompt_parts.join("\n\n");
-        start_turn(state, coalesced, attachments, ctx, cmds);
+        out.push(start_turn(state, coalesced, attachments, ctx));
     }
 
-    emit_index_upsert(state, ctx, cmds);
+    out.push(emit_index_upsert(state, ctx));
+    out
 }
 
-fn emit_index_upsert(state: &SessionState, ctx: &Ctx, cmds: &mut Vec<Cmd>) {
-    let target = ObjectKey::new(worker_name(ctx), INDEX_CLASS, INDEX_ID);
-    let payload = serde_json::to_vec(&IndexMsg::Upsert(state.summary())).unwrap_or_default();
-    cmds.push(Cmd::cast_do(target, payload));
-}
-
-fn worker_name(ctx: &Ctx) -> String {
-    ctx.self_key()
-        .map(|k| k.worker.clone())
-        .or_else(|| ctx.env("DJINN_WORKER_NAME").map(String::from))
-        .unwrap_or_else(|| WORKER_NAME_DEFAULT.to_string())
+fn emit_index_upsert(state: &SessionState, ctx: &Ctx) -> ElmCmd<SessionActorMsg> {
+    ctx.do_cast::<Index, _>(INDEX_ID, &IndexMsg::Upsert(state.summary()))
 }
 
 fn watchdog_tag(run_id: &str) -> String {
@@ -1181,7 +1046,8 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use alakir_sdk::TestHarness;
+    use alakir_sdk::{Cmd, EffectOutput, ObjectKey, TestHarness};
+    use djinn_proto::CATALOG_CLASS;
 
     use super::*;
 
@@ -1290,7 +1156,7 @@ mod tests {
             .iter()
             .find_map(|c| match c {
                 Cmd::RunJob { id, job, env } => {
-                    assert_eq!(job, "djinn-runner");
+                    assert_eq!(job, "runner");
                     assert_eq!(env.get("INPUT_CAS").map(String::as_str), Some("sha256:aaa"));
                     Some(*id)
                 }
@@ -1460,7 +1326,7 @@ mod tests {
             .iter()
             .find_map(|c| match c {
                 Cmd::RunJob { id, job, .. } => {
-                    assert_eq!(job, "djinn-runner");
+                    assert_eq!(job, "runner");
                     Some(*id)
                 }
                 _ => None,

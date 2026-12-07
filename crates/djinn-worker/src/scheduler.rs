@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 
-use alakir_sdk::{Actor, Cmd, Ctx, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx};
-use djinn_proto::{
-    SESSION_CLASS, ScheduleDef, SchedulerQuery, SchedulerReply, SessionMsg, WORKER_NAME_DEFAULT,
+use alakir_sdk::{
+    Ctx, ElmActor, ElmCmd, HttpReply, HttpRequest, HttpResponse, Msg, Reply, ViewCtx, actor,
 };
+use djinn_proto::{ScheduleDef, SchedulerQuery, SchedulerReply, SessionMsg};
 use serde::{Deserialize, Serialize};
+
+use crate::Session;
 
 const MIN_INTERVAL_SECS: u64 = 60;
 
@@ -26,122 +28,116 @@ impl SchedulerState {
     }
 }
 
+#[derive(Msg)]
+pub enum SchedulerMsg {
+    #[call]
+    Call(SchedulerQuery, Reply<SchedulerReply>),
+    #[alarm]
+    Alarm { tag: String, fired_at_ms: u64 },
+    #[http_fallback]
+    Http(HttpReply),
+}
+
 pub struct SchedulerActor;
 
-impl Actor for SchedulerActor {
+#[actor]
+impl ElmActor for SchedulerActor {
     type State = SchedulerState;
+    type Msg = SchedulerMsg;
 
-    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
-        let mut cmds = Vec::new();
+    fn update(
+        mut state: Self::State,
+        msg: Self::Msg,
+        ctx: &mut Ctx,
+    ) -> (Self::State, ElmCmd<Self::Msg>) {
         match msg {
-            Msg::Call {
-                call_id, payload, ..
-            } => match serde_json::from_slice::<SchedulerQuery>(&payload) {
-                Ok(SchedulerQuery::List) => {
-                    reply(
-                        &mut cmds,
-                        call_id,
-                        &SchedulerReply::Schedules(state.sorted_list()),
+            SchedulerMsg::Call(SchedulerQuery::List, reply) => {
+                let list = state.sorted_list();
+                (state, reply.send(&SchedulerReply::Schedules(list)))
+            }
+            SchedulerMsg::Call(SchedulerQuery::Upsert(mut sched), reply) => {
+                sched.id = sanitize_id(&sched.id);
+                sched.prompt = sched.prompt.trim().to_string();
+                sched.channel = sched.channel.trim().to_string();
+                sched.timezone = sched.timezone.trim().to_string();
+                sched.cron = sched
+                    .cron
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                sched.agent_name = sched
+                    .agent_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if sched.id.is_empty() || sched.prompt.is_empty() {
+                    return (
+                        state,
+                        reply.send(&SchedulerReply::Err(
+                            "schedule id and prompt are required".into(),
+                        )),
                     );
                 }
-                Ok(SchedulerQuery::Upsert(mut sched)) => {
-                    sched.id = sanitize_id(&sched.id);
-                    sched.prompt = sched.prompt.trim().to_string();
-                    sched.channel = sched.channel.trim().to_string();
-                    sched.timezone = sched.timezone.trim().to_string();
-                    sched.cron = sched
-                        .cron
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    sched.agent_name = sched
-                        .agent_name
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    if sched.id.is_empty() || sched.prompt.is_empty() {
-                        reply(
-                            &mut cmds,
-                            call_id,
-                            &SchedulerReply::Err("schedule id and prompt are required".into()),
-                        );
-                        return (state, cmds);
-                    }
-                    if sched.cron.is_none() {
-                        sched.interval_secs = sched.interval_secs.max(MIN_INTERVAL_SECS);
-                    }
-                    let now = ctx.now_ms();
-                    if let Some(existing) = state.schedules.get(&sched.id) {
-                        sched.last_run_ms = existing.last_run_ms;
-                        sched.last_session_id = existing.last_session_id.clone();
-                        sched.run_count = existing.run_count;
-                    }
-                    let next_result = compute_next_run_ms(&sched, now);
-                    let next_ms = match next_result {
-                        Ok(ms) => ms,
-                        Err(e) => {
-                            reply(&mut cmds, call_id, &SchedulerReply::Err(e));
-                            return (state, cmds);
-                        }
-                    };
-                    let tag = alarm_tag(&sched.id);
-                    if sched.enabled {
-                        sched.next_run_ms = next_ms;
-                        cmds.push(Cmd::set_alarm(next_ms, tag));
-                    } else {
-                        sched.next_run_ms = 0;
-                        cmds.push(Cmd::cancel_alarm(tag));
-                    }
-                    state.schedules.insert(sched.id.clone(), sched);
-                    reply(&mut cmds, call_id, &SchedulerReply::Ok);
+                if sched.cron.is_none() {
+                    sched.interval_secs = sched.interval_secs.max(MIN_INTERVAL_SECS);
                 }
-                Ok(SchedulerQuery::Delete { id }) => {
-                    state.schedules.remove(&id);
-                    cmds.push(Cmd::cancel_alarm(alarm_tag(&id)));
-                    reply(&mut cmds, call_id, &SchedulerReply::Ok);
+                let now = ctx.now_ms();
+                if let Some(existing) = state.schedules.get(&sched.id) {
+                    sched.last_run_ms = existing.last_run_ms;
+                    sched.last_session_id = existing.last_session_id.clone();
+                    sched.run_count = existing.run_count;
                 }
-                Ok(SchedulerQuery::TriggerNow { id }) => {
-                    let now = ctx.now_ms();
-                    if let Some(session_id) =
-                        fire_schedule(&mut state, &id, now, false, ctx, &mut cmds)
-                    {
-                        reply(
-                            &mut cmds,
-                            call_id,
-                            &SchedulerReply::Triggered { session_id },
-                        );
-                    } else {
-                        reply(
-                            &mut cmds,
-                            call_id,
-                            &SchedulerReply::Err(format!("schedule '{id}' not found")),
-                        );
-                    }
-                }
-                Err(e) => {
-                    reply(
-                        &mut cmds,
-                        call_id,
-                        &SchedulerReply::Err(format!("invalid scheduler query: {e}")),
-                    );
-                }
-            },
-            Msg::Alarm { tag, fired_at_ms } => {
-                if let Some(id) = tag.strip_prefix("sched:") {
-                    let now = fired_at_ms.max(ctx.now_ms());
-                    let enabled = state.schedules.get(id).is_some_and(|s| s.enabled);
-                    if enabled {
-                        fire_schedule(&mut state, id, now, true, ctx, &mut cmds);
-                    }
+                let next_ms = match compute_next_run_ms(&sched, now) {
+                    Ok(ms) => ms,
+                    Err(e) => return (state, reply.send(&SchedulerReply::Err(e))),
+                };
+                let tag = alarm_tag(&sched.id);
+                let alarm_cmd = if sched.enabled {
+                    sched.next_run_ms = next_ms;
+                    ElmCmd::set_alarm(next_ms, tag)
+                } else {
+                    sched.next_run_ms = 0;
+                    ElmCmd::cancel_alarm(tag)
+                };
+                state.schedules.insert(sched.id.clone(), sched);
+                (state, alarm_cmd.and(reply.send(&SchedulerReply::Ok)))
+            }
+            SchedulerMsg::Call(SchedulerQuery::Delete { id }, reply) => {
+                state.schedules.remove(&id);
+                (
+                    state,
+                    ElmCmd::cancel_alarm(alarm_tag(&id)).and(reply.send(&SchedulerReply::Ok)),
+                )
+            }
+            SchedulerMsg::Call(SchedulerQuery::TriggerNow { id }, reply) => {
+                let now = ctx.now_ms();
+                match fire_schedule(&mut state, &id, now, false, ctx) {
+                    Some((session_id, cmd)) => (
+                        state,
+                        cmd.and(reply.send(&SchedulerReply::Triggered { session_id })),
+                    ),
+                    None => (
+                        state,
+                        reply.send(&SchedulerReply::Err(format!("schedule '{id}' not found"))),
+                    ),
                 }
             }
-            Msg::Http(req) => {
-                cmds.push(Cmd::reply_http(
-                    req.id,
-                    HttpResponse::json(200, &state.sorted_list()),
-                ));
+            SchedulerMsg::Alarm { tag, fired_at_ms } => {
+                let Some(id) = tag.strip_prefix("sched:") else {
+                    return (state, ElmCmd::none());
+                };
+                let now = fired_at_ms.max(ctx.now_ms());
+                if !state.schedules.get(id).is_some_and(|s| s.enabled) {
+                    return (state, ElmCmd::none());
+                }
+                let cmd = fire_schedule(&mut state, id, now, true, ctx)
+                    .map(|(_, c)| c)
+                    .unwrap_or_else(ElmCmd::none);
+                (state, cmd)
             }
-            _ => {}
+            SchedulerMsg::Http(reply) => {
+                let list = state.sorted_list();
+                (state, reply.json(200, &list))
+            }
         }
-        (state, cmds)
     }
 
     fn view(state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
@@ -155,8 +151,7 @@ fn fire_schedule(
     now_ms: u64,
     rearm: bool,
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) -> Option<String> {
+) -> Option<(String, ElmCmd<SchedulerMsg>)> {
     let sched = state.schedules.get_mut(id)?;
     let epoch_secs = now_ms / 1_000;
     let session_id = format!("sched:{id}:{epoch_secs}");
@@ -181,9 +176,7 @@ fn fire_schedule(
         message_ts: None,
         attachments: Vec::new(),
     };
-    let target = ObjectKey::new(worker_name(ctx), SESSION_CLASS, session_id.clone());
-    let payload = serde_json::to_vec(&msg).unwrap_or_default();
-    cmds.push(Cmd::cast_do(target, payload));
+    let mut cmds = ctx.do_cast::<Session, _>(session_id.clone(), &msg);
 
     sched.last_run_ms = Some(now_ms);
     sched.last_session_id = Some(session_id.clone());
@@ -192,7 +185,7 @@ fn fire_schedule(
         match compute_next_run_ms(sched, now_ms) {
             Ok(next_ms) => {
                 sched.next_run_ms = next_ms;
-                cmds.push(Cmd::set_alarm(next_ms, alarm_tag(id)));
+                cmds.push(ElmCmd::set_alarm(next_ms, alarm_tag(id)));
             }
             Err(_) => {
                 sched.enabled = false;
@@ -200,7 +193,7 @@ fn fire_schedule(
             }
         }
     }
-    Some(session_id)
+    Some((session_id, cmds))
 }
 
 fn compute_next_run_ms(sched: &ScheduleDef, after_ms: u64) -> Result<u64, String> {
@@ -467,21 +460,9 @@ fn sanitize_id(raw: &str) -> String {
     cleaned.trim_matches('-').to_string()
 }
 
-fn worker_name(ctx: &Ctx) -> String {
-    ctx.self_key()
-        .map(|k| k.worker.clone())
-        .or_else(|| ctx.env("DJINN_WORKER_NAME").map(String::from))
-        .unwrap_or_else(|| WORKER_NAME_DEFAULT.to_string())
-}
-
-fn reply(cmds: &mut Vec<Cmd>, call_id: u64, val: &SchedulerReply) {
-    let bytes = serde_json::to_vec(val).unwrap_or_default();
-    cmds.push(Cmd::reply_call(call_id, bytes));
-}
-
 #[cfg(test)]
 mod tests {
-    use alakir_sdk::TestHarness;
+    use alakir_sdk::{Cmd, ObjectKey, TestHarness};
 
     use super::*;
 

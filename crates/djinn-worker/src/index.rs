@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use alakir_sdk::{Actor, Cmd, Ctx, HttpRequest, HttpResponse, Msg, ViewCtx};
+use alakir_sdk::{
+    Ctx, ElmActor, ElmCmd, HttpReply, HttpRequest, HttpResponse, Msg, Reply, ViewCtx, actor,
+};
 use djinn_proto::{IndexMsg, IndexQuery, SessionSummary};
 use serde::{Deserialize, Serialize};
 
@@ -23,45 +25,45 @@ impl IndexState {
     }
 }
 
+#[derive(Msg)]
+pub enum IndexActorMsg {
+    #[cast]
+    Cast(IndexMsg),
+    #[call]
+    Call(IndexQuery, Reply<Vec<SessionSummary>>),
+    #[http_fallback]
+    Http(HttpReply),
+}
+
 pub struct IndexActor;
 
-impl Actor for IndexActor {
+#[actor]
+impl ElmActor for IndexActor {
     type State = IndexState;
+    type Msg = IndexActorMsg;
 
-    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
+    fn update(
+        mut state: Self::State,
+        msg: Self::Msg,
+        _ctx: &mut Ctx,
+    ) -> (Self::State, ElmCmd<Self::Msg>) {
         match msg {
-            Msg::Cast { payload, .. } | Msg::Actor { payload, .. } => {
-                match serde_json::from_slice::<IndexMsg>(&payload) {
-                    Ok(IndexMsg::Upsert(summary)) => {
-                        state.sessions.insert(summary.id.clone(), summary);
-                    }
-                    Ok(IndexMsg::Delete { id }) => {
-                        state.sessions.remove(&id);
-                    }
-                    Err(e) => ctx.warn(format!("index ignoring invalid cast: {e}")),
-                }
-                (state, Vec::new())
+            IndexActorMsg::Cast(IndexMsg::Upsert(summary)) => {
+                state.sessions.insert(summary.id.clone(), summary);
+                (state, ElmCmd::none())
             }
-            Msg::Call {
-                call_id, payload, ..
-            } => {
-                let query =
-                    serde_json::from_slice::<IndexQuery>(&payload).unwrap_or(IndexQuery::List);
-                let bytes = match query {
-                    IndexQuery::List => {
-                        serde_json::to_vec(&state.sorted_list()).unwrap_or_default()
-                    }
-                };
-                (state, vec![Cmd::reply_call(call_id, bytes)])
+            IndexActorMsg::Cast(IndexMsg::Delete { id }) => {
+                state.sessions.remove(&id);
+                (state, ElmCmd::none())
             }
-            Msg::Http(req) => (
-                state.clone(),
-                vec![Cmd::reply_http(
-                    req.id,
-                    HttpResponse::json(200, &state.sorted_list()),
-                )],
-            ),
-            _ => (state, Vec::new()),
+            IndexActorMsg::Call(IndexQuery::List, reply) => {
+                let list = state.sorted_list();
+                (state, reply.send(&list))
+            }
+            IndexActorMsg::Http(reply) => {
+                let list = state.sorted_list();
+                (state, reply.json(200, &list))
+            }
         }
     }
 

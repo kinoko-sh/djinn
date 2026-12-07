@@ -3,10 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alakir_sdk::{Actor, Cmd, Ctx, EffectOutput, Msg, SqlParam};
+use alakir_sdk::{Ctx, DbResult, ElmActor, ElmCmd, Msg, Reply, SqlParam, actor};
 use djinn_proto::{
-    AgentDef, CatalogQuery, CatalogReply, DB_NAME_DEFAULT, MemoryEntry, PageEntry, SkillDef,
-    TurnContext,
+    AgentDef, CatalogQuery, CatalogReply, MemoryEntry, PageEntry, SkillDef, TurnContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,32 +18,21 @@ const DDL_STMTS: [&str; 4] = [
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WaitingCall {
-    call_id: u64,
+    reply: Reply<CatalogReply>,
     query: CatalogQuery,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HydrateJoin {
-    call_id: u64,
+    reply: Option<Reply<CatalogReply>>,
     agent_name: Option<String>,
     agents: Option<Vec<AgentDef>>,
     skills: Option<Vec<SkillDef>>,
     memories: Option<Vec<MemoryEntry>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum PendingOp {
-    SchemaInit,
-    Simple { call_id: u64, kind: SimpleKind },
-    UpsertAgentStep2 { call_id: u64, agent: AgentDef },
-    UpsertSkillStep2 { call_id: u64, skill: SkillDef },
-    UpsertMemoryStep2 { call_id: u64, memory: MemoryEntry },
-    UpsertPageStep2 { call_id: u64, page: PageEntry },
-    HydratePart { join_id: u64, part: HydratePart },
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-enum SimpleKind {
+pub enum SimpleKind {
     AckOk,
     ListAgents,
     ListSkills,
@@ -54,7 +42,7 @@ enum SimpleKind {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-enum HydratePart {
+pub enum HydratePart {
     Agents,
     Skills,
     Memories,
@@ -66,226 +54,326 @@ pub struct CatalogState {
     init_in_flight: bool,
     init_remaining: usize,
     init_waiters: Vec<WaitingCall>,
-    next_id: u64,
-    pending: BTreeMap<u64, PendingOp>,
+    next_join_id: u64,
     hydrates: BTreeMap<u64, HydrateJoin>,
     #[serde(default)]
     public_pages: BTreeSet<String>,
 }
 
 impl CatalogState {
-    fn alloc_id(&mut self) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.next_id
+    fn alloc_join_id(&mut self) -> u64 {
+        self.next_join_id = self.next_join_id.wrapping_add(1).max(1);
+        self.next_join_id
     }
+}
+
+#[derive(Msg)]
+pub enum CatalogMsg {
+    #[call]
+    Call(CatalogQuery, Reply<CatalogReply>),
+    #[effect]
+    SchemaInitDone { res: DbResult },
+    #[effect]
+    SimpleDone {
+        reply: Reply<CatalogReply>,
+        kind: SimpleKind,
+        res: DbResult,
+    },
+    #[effect]
+    UpsertAgentStep2 {
+        reply: Reply<CatalogReply>,
+        agent: AgentDef,
+        res: DbResult,
+    },
+    #[effect]
+    UpsertSkillStep2 {
+        reply: Reply<CatalogReply>,
+        skill: SkillDef,
+        res: DbResult,
+    },
+    #[effect]
+    UpsertMemoryStep2 {
+        reply: Reply<CatalogReply>,
+        memory: MemoryEntry,
+        res: DbResult,
+    },
+    #[effect]
+    UpsertPageStep2 {
+        reply: Reply<CatalogReply>,
+        page: PageEntry,
+        res: DbResult,
+    },
+    #[effect]
+    HydratePartDone {
+        join_id: u64,
+        part: HydratePart,
+        res: DbResult,
+    },
 }
 
 pub struct CatalogActor;
 
-impl Actor for CatalogActor {
+#[actor]
+impl ElmActor for CatalogActor {
     type State = CatalogState;
+    type Msg = CatalogMsg;
 
-    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
-        let mut cmds = Vec::new();
+    fn update(
+        mut state: Self::State,
+        msg: Self::Msg,
+        ctx: &mut Ctx,
+    ) -> (Self::State, ElmCmd<Self::Msg>) {
         match msg {
-            Msg::Call {
-                call_id, payload, ..
-            } => match serde_json::from_slice::<CatalogQuery>(&payload) {
-                Ok(query) => {
-                    if state.schema_ready {
-                        dispatch_query(&mut state, call_id, query, ctx, &mut cmds);
+            CatalogMsg::Call(query, reply) => {
+                if state.schema_ready {
+                    let cmd = dispatch_query(&mut state, reply, query, ctx);
+                    (state, cmd)
+                } else {
+                    state.init_waiters.push(WaitingCall { reply, query });
+                    let cmd = if !state.init_in_flight {
+                        start_schema_init(&mut state, ctx)
                     } else {
-                        state.init_waiters.push(WaitingCall { call_id, query });
-                        if !state.init_in_flight {
-                            start_schema_init(&mut state, ctx, &mut cmds);
+                        ElmCmd::none()
+                    };
+                    (state, cmd)
+                }
+            }
+            CatalogMsg::SchemaInitDone { res: Ok(_) } => {
+                state.init_remaining = state.init_remaining.saturating_sub(1);
+                if state.init_remaining == 0 {
+                    state.schema_ready = true;
+                    state.init_in_flight = false;
+                    let waiters = std::mem::take(&mut state.init_waiters);
+                    let cmds = waiters
+                        .into_iter()
+                        .map(|w| dispatch_query(&mut state, w.reply, w.query, ctx))
+                        .collect();
+                    return (state, cmds);
+                }
+                (state, ElmCmd::none())
+            }
+            CatalogMsg::SchemaInitDone { res: Err(e) } => {
+                ctx.error(format!("catalog schema init failed: {e}"));
+                state.init_in_flight = false;
+                state.init_remaining = 0;
+                let msg = CatalogReply::Err(format!("db init failed: {e}"));
+                let cmds = std::mem::take(&mut state.init_waiters)
+                    .into_iter()
+                    .map(|w| w.reply.send(&msg))
+                    .collect();
+                (state, cmds)
+            }
+            CatalogMsg::SimpleDone { reply, kind, res } => {
+                let out = match res {
+                    Ok(db) => match kind {
+                        SimpleKind::AckOk => CatalogReply::Ok,
+                        SimpleKind::ListAgents => CatalogReply::Agents(decode_agents(&db.rows)),
+                        SimpleKind::ListSkills => CatalogReply::Skills(decode_skills(&db.rows)),
+                        SimpleKind::ListMemories => {
+                            CatalogReply::Memories(decode_memories(&db.rows))
                         }
+                        SimpleKind::ListPages => {
+                            CatalogReply::Pages(decode_pages(&db.rows, &state.public_pages))
+                        }
+                        SimpleKind::GetPage => CatalogReply::Page(
+                            decode_pages(&db.rows, &state.public_pages)
+                                .into_iter()
+                                .next(),
+                        ),
+                    },
+                    Err(e) => CatalogReply::Err(e.0),
+                };
+                (state, reply.send(&out))
+            }
+            CatalogMsg::UpsertAgentStep2 { reply, agent, res } => match res {
+                Ok(_) => {
+                    let skills_json =
+                        serde_json::to_string(&agent.skills).unwrap_or_else(|_| "[]".into());
+                    let cmd = ctx
+                        .db("main")
+                        .query("INSERT INTO agents (name, description, soul_md, harness, model, skills_json, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                        .params([
+                            SqlParam::Text(agent.name),
+                            SqlParam::Text(agent.description),
+                            SqlParam::Text(agent.soul_md),
+                            SqlParam::Text(agent.harness),
+                            SqlParam::Text(agent.model),
+                            SqlParam::Text(skills_json),
+                            SqlParam::Int(agent.updated_at_ms as i64),
+                        ])
+                        .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk));
+                    (state, cmd)
+                }
+                Err(e) => (state, reply.send(&CatalogReply::Err(e.0))),
+            },
+            CatalogMsg::UpsertSkillStep2 { reply, skill, res } => match res {
+                Ok(_) => {
+                    let cmd = ctx
+                        .db("main")
+                        .query("INSERT INTO skills (name, description, content_md, updated_at_ms) VALUES ($1, $2, $3, $4)")
+                        .params([
+                            SqlParam::Text(skill.name),
+                            SqlParam::Text(skill.description),
+                            SqlParam::Text(skill.content_md),
+                            SqlParam::Int(skill.updated_at_ms as i64),
+                        ])
+                        .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk));
+                    (state, cmd)
+                }
+                Err(e) => (state, reply.send(&CatalogReply::Err(e.0))),
+            },
+            CatalogMsg::UpsertMemoryStep2 { reply, memory, res } => match res {
+                Ok(_) => {
+                    let cmd = ctx
+                        .db("main")
+                        .query("INSERT INTO memories (scope, k, content_md, updated_at_ms) VALUES ($1, $2, $3, $4)")
+                        .params([
+                            SqlParam::Text(memory.scope),
+                            SqlParam::Text(memory.key),
+                            SqlParam::Text(memory.content_md),
+                            SqlParam::Int(memory.updated_at_ms as i64),
+                        ])
+                        .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk));
+                    (state, cmd)
+                }
+                Err(e) => (state, reply.send(&CatalogReply::Err(e.0))),
+            },
+            CatalogMsg::UpsertPageStep2 { reply, page, res } => match res {
+                Ok(_) => {
+                    let cmd = ctx
+                        .db("main")
+                        .query("INSERT INTO pages (slug, title, cas_digest, session_id, updated_at_ms) VALUES ($1, $2, $3, $4, $5)")
+                        .params([
+                            SqlParam::Text(page.slug),
+                            SqlParam::Text(page.title),
+                            SqlParam::Text(page.cas_digest),
+                            SqlParam::Text(page.session_id),
+                            SqlParam::Int(page.updated_at_ms as i64),
+                        ])
+                        .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk));
+                    (state, cmd)
+                }
+                Err(e) => (state, reply.send(&CatalogReply::Err(e.0))),
+            },
+            CatalogMsg::HydratePartDone { join_id, part, res } => {
+                let Some(join) = state.hydrates.get_mut(&join_id) else {
+                    return (state, ElmCmd::none());
+                };
+                match res {
+                    Ok(db) => {
+                        match part {
+                            HydratePart::Agents => join.agents = Some(decode_agents(&db.rows)),
+                            HydratePart::Skills => join.skills = Some(decode_skills(&db.rows)),
+                            HydratePart::Memories => {
+                                join.memories = Some(decode_memories(&db.rows))
+                            }
+                        }
+                        if join.agents.is_some() && join.skills.is_some() && join.memories.is_some()
+                        {
+                            let done = state.hydrates.remove(&join_id).unwrap();
+                            let ctx_out = build_turn_context(
+                                done.agent_name.as_deref(),
+                                done.agents.unwrap_or_default(),
+                                done.skills.unwrap_or_default(),
+                                done.memories.unwrap_or_default(),
+                            );
+                            let cmd = done
+                                .reply
+                                .map(|r| r.send(&CatalogReply::TurnContext(ctx_out)))
+                                .unwrap_or_else(ElmCmd::none);
+                            return (state, cmd);
+                        }
+                        (state, ElmCmd::none())
+                    }
+                    Err(e) => {
+                        let cmd = state
+                            .hydrates
+                            .remove(&join_id)
+                            .and_then(|done| done.reply)
+                            .map(|r| r.send(&CatalogReply::Err(e.0)))
+                            .unwrap_or_else(ElmCmd::none);
+                        (state, cmd)
                     }
                 }
-                Err(e) => {
-                    reply(
-                        &mut cmds,
-                        call_id,
-                        &CatalogReply::Err(format!("invalid query: {e}")),
-                    );
-                }
-            },
-            Msg::EffectResult { id, result } => {
-                handle_effect(&mut state, id, result, ctx, &mut cmds);
             }
-            _ => {}
         }
-        (state, cmds)
     }
 }
 
-fn db_name(ctx: &Ctx) -> String {
-    ctx.env("DJINN_DB_NAME")
-        .unwrap_or(DB_NAME_DEFAULT)
-        .to_string()
-}
-
-fn reply(cmds: &mut Vec<Cmd>, call_id: u64, val: &CatalogReply) {
-    let bytes = serde_json::to_vec(val).unwrap_or_default();
-    cmds.push(Cmd::reply_call(call_id, bytes));
-}
-
-fn start_schema_init(state: &mut CatalogState, ctx: &Ctx, cmds: &mut Vec<Cmd>) {
-    let db = db_name(ctx);
+fn start_schema_init(state: &mut CatalogState, ctx: &Ctx) -> ElmCmd<CatalogMsg> {
     state.init_in_flight = true;
     state.init_remaining = DDL_STMTS.len();
-    for sql in DDL_STMTS {
-        let eff_id = state.alloc_id();
-        state.pending.insert(eff_id, PendingOp::SchemaInit);
-        cmds.push(Cmd::query_db(eff_id, db.clone(), sql));
-    }
+    DDL_STMTS
+        .iter()
+        .map(|sql| {
+            ctx.db("main")
+                .query(*sql)
+                .then(CatalogMsg::on_schema_init_done())
+        })
+        .collect()
 }
 
 fn dispatch_query(
     state: &mut CatalogState,
-    call_id: u64,
+    reply: Reply<CatalogReply>,
     query: CatalogQuery,
     ctx: &Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    let db = db_name(ctx);
+) -> ElmCmd<CatalogMsg> {
     let now_ms = ctx.now_ms();
     match query {
-        CatalogQuery::ListAgents => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::ListAgents,
-                },
-            );
-            cmds.push(Cmd::query_db(
-                eff_id,
-                db,
-                "SELECT name, description, soul_md, harness, model, skills_json, updated_at_ms FROM agents ORDER BY name ASC",
-            ));
-        }
+        CatalogQuery::ListAgents => ctx
+            .db("main")
+            .query("SELECT name, description, soul_md, harness, model, skills_json, updated_at_ms FROM agents ORDER BY name ASC")
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::ListAgents)),
         CatalogQuery::UpsertAgent(mut agent) => {
             agent.name = agent.name.trim().to_string();
             if agent.name.is_empty() {
-                reply(
-                    cmds,
-                    call_id,
-                    &CatalogReply::Err("agent name required".into()),
-                );
-                return;
+                return reply.send(&CatalogReply::Err("agent name required".into()));
             }
             agent.updated_at_ms = now_ms;
-            let eff_id = state.alloc_id();
             let name = agent.name.clone();
-            state
-                .pending
-                .insert(eff_id, PendingOp::UpsertAgentStep2 { call_id, agent });
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM agents WHERE name = $1",
-                vec![SqlParam::Text(name)],
-            ));
+            ctx.db("main")
+                .query("DELETE FROM agents WHERE name = $1")
+                .param(SqlParam::Text(name))
+                .then(CatalogMsg::on_upsert_agent_step2(reply, agent))
         }
-        CatalogQuery::DeleteAgent { name } => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::AckOk,
-                },
-            );
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM agents WHERE name = $1",
-                vec![SqlParam::Text(name)],
-            ));
-        }
-        CatalogQuery::ListSkills => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::ListSkills,
-                },
-            );
-            cmds.push(Cmd::query_db(
-                eff_id,
-                db,
-                "SELECT name, description, content_md, updated_at_ms FROM skills ORDER BY name ASC",
-            ));
-        }
+        CatalogQuery::DeleteAgent { name } => ctx
+            .db("main")
+            .query("DELETE FROM agents WHERE name = $1")
+            .param(SqlParam::Text(name))
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk)),
+        CatalogQuery::ListSkills => ctx
+            .db("main")
+            .query("SELECT name, description, content_md, updated_at_ms FROM skills ORDER BY name ASC")
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::ListSkills)),
         CatalogQuery::UpsertSkill(mut skill) => {
             skill.name = skill.name.trim().to_string();
             if skill.name.is_empty() {
-                reply(
-                    cmds,
-                    call_id,
-                    &CatalogReply::Err("skill name required".into()),
-                );
-                return;
+                return reply.send(&CatalogReply::Err("skill name required".into()));
             }
             skill.updated_at_ms = now_ms;
-            let eff_id = state.alloc_id();
             let name = skill.name.clone();
-            state
-                .pending
-                .insert(eff_id, PendingOp::UpsertSkillStep2 { call_id, skill });
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM skills WHERE name = $1",
-                vec![SqlParam::Text(name)],
-            ));
+            ctx.db("main")
+                .query("DELETE FROM skills WHERE name = $1")
+                .param(SqlParam::Text(name))
+                .then(CatalogMsg::on_upsert_skill_step2(reply, skill))
         }
-        CatalogQuery::DeleteSkill { name } => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::AckOk,
-                },
-            );
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM skills WHERE name = $1",
-                vec![SqlParam::Text(name)],
-            ));
-        }
-        CatalogQuery::ListMemories { scope } => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::ListMemories,
-                },
-            );
-            match scope.filter(|s| !s.trim().is_empty()) {
-                Some(sc) => cmds.push(Cmd::query_db_params(
-                    eff_id,
-                    db,
-                    None,
-                    "SELECT scope, k, content_md, updated_at_ms FROM memories WHERE scope = $1 ORDER BY updated_at_ms DESC",
-                    vec![SqlParam::Text(sc)],
-                )),
-                None => cmds.push(Cmd::query_db(
-                    eff_id,
-                    db,
-                    "SELECT scope, k, content_md, updated_at_ms FROM memories ORDER BY updated_at_ms DESC",
-                )),
-            }
-        }
+        CatalogQuery::DeleteSkill { name } => ctx
+            .db("main")
+            .query("DELETE FROM skills WHERE name = $1")
+            .param(SqlParam::Text(name))
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk)),
+        CatalogQuery::ListMemories { scope } => match scope.filter(|s| !s.trim().is_empty()) {
+            Some(sc) => ctx
+                .db("main")
+                .query("SELECT scope, k, content_md, updated_at_ms FROM memories WHERE scope = $1 ORDER BY updated_at_ms DESC")
+                .param(SqlParam::Text(sc))
+                .then(CatalogMsg::on_simple_done(reply, SimpleKind::ListMemories)),
+            None => ctx
+                .db("main")
+                .query("SELECT scope, k, content_md, updated_at_ms FROM memories ORDER BY updated_at_ms DESC")
+                .then(CatalogMsg::on_simple_done(reply, SimpleKind::ListMemories)),
+        },
         CatalogQuery::UpsertMemory(mut memory) => {
             memory.scope = memory.scope.trim().to_string();
             if memory.scope.is_empty() {
@@ -293,86 +381,34 @@ fn dispatch_query(
             }
             memory.key = memory.key.trim().to_string();
             if memory.key.is_empty() {
-                reply(
-                    cmds,
-                    call_id,
-                    &CatalogReply::Err("memory key required".into()),
-                );
-                return;
+                return reply.send(&CatalogReply::Err("memory key required".into()));
             }
             memory.updated_at_ms = now_ms;
-            let eff_id = state.alloc_id();
             let scope = memory.scope.clone();
             let key = memory.key.clone();
-            state
-                .pending
-                .insert(eff_id, PendingOp::UpsertMemoryStep2 { call_id, memory });
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM memories WHERE scope = $1 AND k = $2",
-                vec![SqlParam::Text(scope), SqlParam::Text(key)],
-            ));
+            ctx.db("main")
+                .query("DELETE FROM memories WHERE scope = $1 AND k = $2")
+                .params([SqlParam::Text(scope), SqlParam::Text(key)])
+                .then(CatalogMsg::on_upsert_memory_step2(reply, memory))
         }
-        CatalogQuery::DeleteMemory { scope, key } => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::AckOk,
-                },
-            );
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM memories WHERE scope = $1 AND k = $2",
-                vec![SqlParam::Text(scope), SqlParam::Text(key)],
-            ));
-        }
-        CatalogQuery::ListPages => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::ListPages,
-                },
-            );
-            cmds.push(Cmd::query_db(
-                eff_id,
-                db,
-                "SELECT slug, title, cas_digest, session_id, updated_at_ms FROM pages ORDER BY updated_at_ms DESC",
-            ));
-        }
-        CatalogQuery::GetPage { slug } => {
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::GetPage,
-                },
-            );
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "SELECT slug, title, cas_digest, session_id, updated_at_ms FROM pages WHERE slug = $1",
-                vec![SqlParam::Text(slug)],
-            ));
-        }
+        CatalogQuery::DeleteMemory { scope, key } => ctx
+            .db("main")
+            .query("DELETE FROM memories WHERE scope = $1 AND k = $2")
+            .params([SqlParam::Text(scope), SqlParam::Text(key)])
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk)),
+        CatalogQuery::ListPages => ctx
+            .db("main")
+            .query("SELECT slug, title, cas_digest, session_id, updated_at_ms FROM pages ORDER BY updated_at_ms DESC")
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::ListPages)),
+        CatalogQuery::GetPage { slug } => ctx
+            .db("main")
+            .query("SELECT slug, title, cas_digest, session_id, updated_at_ms FROM pages WHERE slug = $1")
+            .param(SqlParam::Text(slug))
+            .then(CatalogMsg::on_simple_done(reply, SimpleKind::GetPage)),
         CatalogQuery::UpsertPage(mut page) => {
             page.slug = page.slug.trim().to_string();
             if page.slug.is_empty() {
-                reply(
-                    cmds,
-                    call_id,
-                    &CatalogReply::Err("page slug required".into()),
-                );
-                return;
+                return reply.send(&CatalogReply::Err("page slug required".into()));
             }
             page.updated_at_ms = now_ms;
             if page.is_public {
@@ -380,349 +416,54 @@ fn dispatch_query(
             } else {
                 state.public_pages.remove(&page.slug);
             }
-            let eff_id = state.alloc_id();
             let slug = page.slug.clone();
-            state
-                .pending
-                .insert(eff_id, PendingOp::UpsertPageStep2 { call_id, page });
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM pages WHERE slug = $1",
-                vec![SqlParam::Text(slug)],
-            ));
+            ctx.db("main")
+                .query("DELETE FROM pages WHERE slug = $1")
+                .param(SqlParam::Text(slug))
+                .then(CatalogMsg::on_upsert_page_step2(reply, page))
         }
         CatalogQuery::DeletePage { slug } => {
             state.public_pages.remove(&slug);
-            let eff_id = state.alloc_id();
-            state.pending.insert(
-                eff_id,
-                PendingOp::Simple {
-                    call_id,
-                    kind: SimpleKind::AckOk,
-                },
-            );
-            cmds.push(Cmd::query_db_params(
-                eff_id,
-                db,
-                None,
-                "DELETE FROM pages WHERE slug = $1",
-                vec![SqlParam::Text(slug)],
-            ));
+            ctx.db("main")
+                .query("DELETE FROM pages WHERE slug = $1")
+                .param(SqlParam::Text(slug))
+                .then(CatalogMsg::on_simple_done(reply, SimpleKind::AckOk))
         }
         CatalogQuery::SetPageVisibility { slug, is_public } => {
             let slug = slug.trim().to_string();
             if slug.is_empty() {
-                reply(
-                    cmds,
-                    call_id,
-                    &CatalogReply::Err("page slug required".into()),
-                );
-                return;
+                return reply.send(&CatalogReply::Err("page slug required".into()));
             }
             if is_public {
                 state.public_pages.insert(slug);
             } else {
                 state.public_pages.remove(&slug);
             }
-            reply(cmds, call_id, &CatalogReply::Ok);
+            reply.send(&CatalogReply::Ok)
         }
         CatalogQuery::HydrateTurn { agent_name } => {
-            let join_id = state.alloc_id();
+            let join_id = state.alloc_join_id();
             state.hydrates.insert(
                 join_id,
                 HydrateJoin {
-                    call_id,
+                    reply: Some(reply),
                     agent_name,
                     agents: None,
                     skills: None,
                     memories: None,
                 },
             );
-
-            let e1 = state.alloc_id();
-            state.pending.insert(
-                e1,
-                PendingOp::HydratePart {
-                    join_id,
-                    part: HydratePart::Agents,
-                },
-            );
-            cmds.push(Cmd::query_db(
-                e1,
-                db.clone(),
-                "SELECT name, description, soul_md, harness, model, skills_json, updated_at_ms FROM agents ORDER BY name ASC",
-            ));
-
-            let e2 = state.alloc_id();
-            state.pending.insert(
-                e2,
-                PendingOp::HydratePart {
-                    join_id,
-                    part: HydratePart::Skills,
-                },
-            );
-            cmds.push(Cmd::query_db(
-                e2,
-                db.clone(),
-                "SELECT name, description, content_md, updated_at_ms FROM skills ORDER BY name ASC",
-            ));
-
-            let e3 = state.alloc_id();
-            state.pending.insert(
-                e3,
-                PendingOp::HydratePart {
-                    join_id,
-                    part: HydratePart::Memories,
-                },
-            );
-            cmds.push(Cmd::query_db(
-                e3,
-                db,
-                "SELECT scope, k, content_md, updated_at_ms FROM memories ORDER BY updated_at_ms DESC",
-            ));
-        }
-    }
-}
-
-fn handle_effect(
-    state: &mut CatalogState,
-    id: u64,
-    result: EffectOutput,
-    ctx: &mut Ctx,
-    cmds: &mut Vec<Cmd>,
-) {
-    let Some(op) = state.pending.remove(&id) else {
-        return;
-    };
-    let db = db_name(ctx);
-
-    match op {
-        PendingOp::SchemaInit => match result {
-            EffectOutput::DbRows { .. } => {
-                state.init_remaining = state.init_remaining.saturating_sub(1);
-                if state.init_remaining == 0 {
-                    state.schema_ready = true;
-                    state.init_in_flight = false;
-                    let waiters = std::mem::take(&mut state.init_waiters);
-                    for w in waiters {
-                        dispatch_query(state, w.call_id, w.query, ctx, cmds);
-                    }
-                }
-            }
-            EffectOutput::DbErr(e) => {
-                ctx.error(format!("catalog schema init failed: {e}"));
-                state.init_in_flight = false;
-                state.init_remaining = 0;
-                let waiters = std::mem::take(&mut state.init_waiters);
-                for w in waiters {
-                    reply(
-                        cmds,
-                        w.call_id,
-                        &CatalogReply::Err(format!("db init failed: {e}")),
-                    );
-                }
-            }
-            other => {
-                state.init_in_flight = false;
-                state.init_remaining = 0;
-                let waiters = std::mem::take(&mut state.init_waiters);
-                for w in waiters {
-                    reply(
-                        cmds,
-                        w.call_id,
-                        &CatalogReply::Err(format!("unexpected db init result: {other:?}")),
-                    );
-                }
-            }
-        },
-        PendingOp::Simple { call_id, kind } => match result {
-            EffectOutput::DbRows { rows, .. } => {
-                let out = match kind {
-                    SimpleKind::AckOk => CatalogReply::Ok,
-                    SimpleKind::ListAgents => CatalogReply::Agents(decode_agents(&rows)),
-                    SimpleKind::ListSkills => CatalogReply::Skills(decode_skills(&rows)),
-                    SimpleKind::ListMemories => CatalogReply::Memories(decode_memories(&rows)),
-                    SimpleKind::ListPages => {
-                        CatalogReply::Pages(decode_pages(&rows, &state.public_pages))
-                    }
-                    SimpleKind::GetPage => CatalogReply::Page(
-                        decode_pages(&rows, &state.public_pages).into_iter().next(),
-                    ),
-                };
-                reply(cmds, call_id, &out);
-            }
-            EffectOutput::DbErr(e) => reply(cmds, call_id, &CatalogReply::Err(e)),
-            other => reply(
-                cmds,
-                call_id,
-                &CatalogReply::Err(format!("unexpected db result: {other:?}")),
-            ),
-        },
-        PendingOp::UpsertAgentStep2 { call_id, agent } => match result {
-            EffectOutput::DbRows { .. } => {
-                let eff_id = state.alloc_id();
-                state.pending.insert(
-                    eff_id,
-                    PendingOp::Simple {
-                        call_id,
-                        kind: SimpleKind::AckOk,
-                    },
-                );
-                let skills_json =
-                    serde_json::to_string(&agent.skills).unwrap_or_else(|_| "[]".into());
-                cmds.push(Cmd::query_db_params(
-                    eff_id,
-                    db,
-                    None,
-                    "INSERT INTO agents (name, description, soul_md, harness, model, skills_json, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                    vec![
-                        SqlParam::Text(agent.name),
-                        SqlParam::Text(agent.description),
-                        SqlParam::Text(agent.soul_md),
-                        SqlParam::Text(agent.harness),
-                        SqlParam::Text(agent.model),
-                        SqlParam::Text(skills_json),
-                        SqlParam::Int(agent.updated_at_ms as i64),
-                    ],
-                ));
-            }
-            EffectOutput::DbErr(e) => reply(cmds, call_id, &CatalogReply::Err(e)),
-            other => reply(
-                cmds,
-                call_id,
-                &CatalogReply::Err(format!("unexpected db result: {other:?}")),
-            ),
-        },
-        PendingOp::UpsertSkillStep2 { call_id, skill } => match result {
-            EffectOutput::DbRows { .. } => {
-                let eff_id = state.alloc_id();
-                state.pending.insert(
-                    eff_id,
-                    PendingOp::Simple {
-                        call_id,
-                        kind: SimpleKind::AckOk,
-                    },
-                );
-                cmds.push(Cmd::query_db_params(
-                    eff_id,
-                    db,
-                    None,
-                    "INSERT INTO skills (name, description, content_md, updated_at_ms) VALUES ($1, $2, $3, $4)",
-                    vec![
-                        SqlParam::Text(skill.name),
-                        SqlParam::Text(skill.description),
-                        SqlParam::Text(skill.content_md),
-                        SqlParam::Int(skill.updated_at_ms as i64),
-                    ],
-                ));
-            }
-            EffectOutput::DbErr(e) => reply(cmds, call_id, &CatalogReply::Err(e)),
-            other => reply(
-                cmds,
-                call_id,
-                &CatalogReply::Err(format!("unexpected db result: {other:?}")),
-            ),
-        },
-        PendingOp::UpsertMemoryStep2 { call_id, memory } => match result {
-            EffectOutput::DbRows { .. } => {
-                let eff_id = state.alloc_id();
-                state.pending.insert(
-                    eff_id,
-                    PendingOp::Simple {
-                        call_id,
-                        kind: SimpleKind::AckOk,
-                    },
-                );
-                cmds.push(Cmd::query_db_params(
-                    eff_id,
-                    db,
-                    None,
-                    "INSERT INTO memories (scope, k, content_md, updated_at_ms) VALUES ($1, $2, $3, $4)",
-                    vec![
-                        SqlParam::Text(memory.scope),
-                        SqlParam::Text(memory.key),
-                        SqlParam::Text(memory.content_md),
-                        SqlParam::Int(memory.updated_at_ms as i64),
-                    ],
-                ));
-            }
-            EffectOutput::DbErr(e) => reply(cmds, call_id, &CatalogReply::Err(e)),
-            other => reply(
-                cmds,
-                call_id,
-                &CatalogReply::Err(format!("unexpected db result: {other:?}")),
-            ),
-        },
-        PendingOp::UpsertPageStep2 { call_id, page } => match result {
-            EffectOutput::DbRows { .. } => {
-                let eff_id = state.alloc_id();
-                state.pending.insert(
-                    eff_id,
-                    PendingOp::Simple {
-                        call_id,
-                        kind: SimpleKind::AckOk,
-                    },
-                );
-                cmds.push(Cmd::query_db_params(
-                    eff_id,
-                    db,
-                    None,
-                    "INSERT INTO pages (slug, title, cas_digest, session_id, updated_at_ms) VALUES ($1, $2, $3, $4, $5)",
-                    vec![
-                        SqlParam::Text(page.slug),
-                        SqlParam::Text(page.title),
-                        SqlParam::Text(page.cas_digest),
-                        SqlParam::Text(page.session_id),
-                        SqlParam::Int(page.updated_at_ms as i64),
-                    ],
-                ));
-            }
-            EffectOutput::DbErr(e) => reply(cmds, call_id, &CatalogReply::Err(e)),
-            other => reply(
-                cmds,
-                call_id,
-                &CatalogReply::Err(format!("unexpected db result: {other:?}")),
-            ),
-        },
-        PendingOp::HydratePart { join_id, part } => {
-            let Some(join) = state.hydrates.get_mut(&join_id) else {
-                return;
-            };
-            match result {
-                EffectOutput::DbRows { rows, .. } => {
-                    match part {
-                        HydratePart::Agents => join.agents = Some(decode_agents(&rows)),
-                        HydratePart::Skills => join.skills = Some(decode_skills(&rows)),
-                        HydratePart::Memories => join.memories = Some(decode_memories(&rows)),
-                    }
-                    if join.agents.is_some() && join.skills.is_some() && join.memories.is_some() {
-                        let done = state.hydrates.remove(&join_id).unwrap();
-                        let ctx_out = build_turn_context(
-                            done.agent_name.as_deref(),
-                            done.agents.unwrap_or_default(),
-                            done.skills.unwrap_or_default(),
-                            done.memories.unwrap_or_default(),
-                        );
-                        reply(cmds, done.call_id, &CatalogReply::TurnContext(ctx_out));
-                    }
-                }
-                EffectOutput::DbErr(e) => {
-                    if let Some(done) = state.hydrates.remove(&join_id) {
-                        reply(cmds, done.call_id, &CatalogReply::Err(e));
-                    }
-                }
-                other => {
-                    if let Some(done) = state.hydrates.remove(&join_id) {
-                        reply(
-                            cmds,
-                            done.call_id,
-                            &CatalogReply::Err(format!("unexpected db result: {other:?}")),
-                        );
-                    }
-                }
-            }
+            ElmCmd::all([
+                ctx.db("main")
+                    .query("SELECT name, description, soul_md, harness, model, skills_json, updated_at_ms FROM agents ORDER BY name ASC")
+                    .then(CatalogMsg::on_hydrate_part_done(join_id, HydratePart::Agents)),
+                ctx.db("main")
+                    .query("SELECT name, description, content_md, updated_at_ms FROM skills ORDER BY name ASC")
+                    .then(CatalogMsg::on_hydrate_part_done(join_id, HydratePart::Skills)),
+                ctx.db("main")
+                    .query("SELECT scope, k, content_md, updated_at_ms FROM memories ORDER BY updated_at_ms DESC")
+                    .then(CatalogMsg::on_hydrate_part_done(join_id, HydratePart::Memories)),
+            ])
         }
     }
 }
@@ -850,7 +591,7 @@ fn decode_pages(rows: &[Vec<Option<String>>], public_pages: &BTreeSet<String>) -
 
 #[cfg(test)]
 mod tests {
-    use alakir_sdk::TestHarness;
+    use alakir_sdk::{Cmd, EffectOutput, TestHarness};
 
     use super::*;
 
