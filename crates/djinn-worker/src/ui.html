@@ -1815,6 +1815,31 @@ async function sendReply() {
 }
 
 // ─── VIEW 4: AGENTS CATALOG ────────────────────────────────────────────────────
+const DEFAULT_LEAD_SOUL = `# Djinn Lead Orchestrator
+
+You are Djinn's lead coordinator running on Alakir.
+
+## Guidelines
+- Keep replies concise, scannable, and direct.
+- Use \`progress\` for meaningful milestones during longer tasks.
+- Use \`ask_user\` (2–5 short buttons, putting the recommended option first with \`(Recommended)\`) whenever you need the user to pick between approaches or confirm an important action.
+- Use \`spawn_agent\` to parallelize independent research, reviews, or implementation slices; results automatically return to your session.
+- Use \`publish_page\` for rich reports, tables, comparisons, or visual dashboards, and share the link.
+- Use \`agent_upsert\`, \`skill_upsert\`, \`memory_set\`, and \`schedule_upsert\` to compound capabilities over time.`;
+
+function editDefaultLead() {
+  STATE.agentDraft = {
+    name: 'lead',
+    description: 'Default Slack & Web orchestrator persona',
+    model: '',
+    harness: '',
+    skills: [],
+    soul_md: DEFAULT_LEAD_SOUL
+  };
+  STATE.agentPreview = false;
+  render();
+}
+
 function activeAgentObj() {
   if (STATE.agentDraft) return STATE.agentDraft;
   const found = DATA.agents.find(x => x.name === STATE.selectedAgent) || DATA.agents[0];
@@ -1822,12 +1847,13 @@ function activeAgentObj() {
     STATE.selectedAgent = found.name;
     return { ...found, skills: [...(found.skills || [])] };
   }
-  return { name: '', description: '', model: '', harness: '', skills: [], soul_md: '' };
+  return { name: 'lead', description: 'Default Slack & Web orchestrator persona', model: '', harness: '', skills: [], soul_md: DEFAULT_LEAD_SOUL };
 }
 
 function renderAgentsView(c) {
   const a = activeAgentObj();
   const isNew = !DATA.agents.some(x => x.name === a.name);
+  const hasLead = DATA.agents.some(x => x.name === 'lead');
   const allSkills = !a.skills || a.skills.length === 0;
 
   c.innerHTML = `
@@ -1838,6 +1864,7 @@ function renderAgentsView(c) {
             <strong style="font-size:12.5px">Dynamic Agents (${DATA.agents.length})</strong>
             <button class="btn btn-xs btn-ink" onclick="startNewAgent()">+ New</button>
           </div>
+          ${!hasLead ? `<button class="btn btn-xs" style="width:100%;justify-content:center" onclick="editDefaultLead()">★ Customize default @lead</button>` : ''}
         </div>
         <div class="md-list-items">
           ${DATA.agents.map(item => `
@@ -2297,21 +2324,44 @@ function fmtInterval(secs) {
   if (s >= 60 && s % 60 === 0) return `${s / 60}m`;
   return `${s}s`;
 }
+function fmtNextRun(ms) {
+  if (!ms) return 'paused';
+  const d = new Date(ms);
+  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
 function activeScheduleObj() {
   if (STATE.scheduleDraft) return STATE.scheduleDraft;
   const found = DATA.schedules.find(x => x.id === STATE.selectedSchedule) || DATA.schedules[0];
   if (found) { STATE.selectedSchedule = found.id; return { ...found }; }
-  return { id: '', prompt: '', agent_name: '', channel: '', interval_secs: 3600, enabled: true, run_count: 0 };
+  return { id: '', prompt: '', agent_name: '', channel: '', interval_secs: 3600, cron: '0 9 * * 1-5', timezone: 'Europe/Madrid', enabled: true, run_count: 0 };
 }
 function renderSchedulesView(c) {
   const sc = activeScheduleObj();
   const isNew = !DATA.schedules.some(x => x.id === sc.id);
-  const presets = [
+  const useCron = !!(sc.cron && sc.cron.trim());
+  const intervalPresets = [
     [900, '15m'],
     [3600, '1h'],
     [21600, '6h'],
     [86400, 'Daily'],
     [604800, 'Weekly']
+  ];
+  const cronPresets = [
+    ['0 9 * * *', 'Daily 09:00'],
+    ['0 9 * * 1-5', 'Weekdays 09:00'],
+    ['*/15 * * * *', 'Every 15m'],
+    ['0 18 * * 5', 'Fri 18:00']
+  ];
+  const tzOptions = [
+    'Europe/Madrid',
+    'UTC',
+    'Europe/London',
+    'Europe/Paris',
+    'Europe/Berlin',
+    'America/New_York',
+    'America/Chicago',
+    'America/Los_Angeles',
+    'Asia/Tokyo'
   ];
   const origin = window.location.origin;
 
@@ -2329,7 +2379,7 @@ function renderSchedulesView(c) {
             <div class="md-item ${!isNew && item.id===sc.id?'active':''}" onclick="STATE.selectedSchedule='${esc(item.id)}';STATE.scheduleDraft=null;render()">
               <div class="md-item-title">
                 <span>◷ ${esc(item.id)}</span>
-                <span class="badge ${item.enabled ? 'b-ok' : 'b-mut'}">${item.enabled ? 'every ' + fmtInterval(item.interval_secs) : 'paused'}</span>
+                <span class="badge ${item.enabled ? 'b-ok' : 'b-mut'}">${item.enabled ? (item.cron ? esc(item.cron) : 'every ' + fmtInterval(item.interval_secs)) : 'paused'}</span>
               </div>
               <div class="md-item-desc">${esc(item.prompt)}</div>
               <div class="md-item-meta">
@@ -2337,7 +2387,7 @@ function renderSchedulesView(c) {
                 <span>·</span>
                 <span>${esc(item.channel || 'web')}</span>
                 <span>·</span>
-                <span>${item.run_count || 0} runs</span>
+                <span>next: ${esc(fmtNextRun(item.next_run_ms))}</span>
               </div>
             </div>
           `).join('') || `<div class="mut" style="padding:14px;font-size:12px">No schedules yet. Create one here or ask Djinn in Slack via <code>schedule_upsert</code>.</div>`}
@@ -2350,7 +2400,8 @@ function renderSchedulesView(c) {
             <h2 style="margin:0;font-size:18px">${sc.id ? esc(sc.id) : 'New Schedule'}</h2>
             <div class="mono mut" style="font-size:11.5px;margin-top:2px">
               Driven by Alakir DO alarms (<code>Scheduler/main</code>)
-              ${sc.last_session_id ? ` · last run: <a style="cursor:pointer" onclick="nav('session','${esc(sc.last_session_id)}')">${esc(sc.last_session_id)} →</a>` : ''}
+              ${sc.next_run_ms ? ` · next: ${esc(fmtNextRun(sc.next_run_ms))}` : ''}
+              ${sc.last_session_id ? ` · last: <a style="cursor:pointer" onclick="nav('session','${esc(sc.last_session_id)}')">${esc(sc.last_session_id)} →</a>` : ''}
             </div>
           </div>
           <div style="display:flex;gap:8px">
@@ -2375,22 +2426,52 @@ function renderSchedulesView(c) {
                 </select>
               </div>
             </div>
-            <div class="form-grid" style="margin-top:12px">
-              <div class="field" style="margin:0">
-                <label>Interval (seconds, min 60)</label>
-                <input type="text" id="sc-interval" value="${esc(sc.interval_secs || 3600)}" />
-                <div class="chip-grid" style="margin-top:6px">
-                  ${presets.map(([secs, lbl]) => `<span class="chip ${Number(sc.interval_secs)===secs?'on':''}" onclick="document.getElementById('sc-interval').value=${secs}">${lbl}</span>`).join('')}
+
+            <div style="margin:12px 0 10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div class="filter-pills">
+                <button class="fpill ${useCron?'active':''}" onclick="switchScheduleMode(true)">Wall-clock Cron</button>
+                <button class="fpill ${!useCron?'active':''}" onclick="switchScheduleMode(false)">Fixed Interval</button>
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink);cursor:pointer;font-weight:600">
+                <input type="checkbox" id="sc-enabled" style="width:auto" ${sc.enabled !== false ? 'checked' : ''} /> Enabled
+              </label>
+            </div>
+
+            ${useCron ? `
+              <div class="form-grid" style="margin-bottom:0">
+                <div class="field" style="margin:0">
+                  <label>Cron Expression (min hour dom month dow)</label>
+                  <input type="text" id="sc-cron" placeholder="0 9 * * 1-5" value="${esc(sc.cron || '0 9 * * 1-5')}" />
+                  <div class="chip-grid" style="margin-top:6px">
+                    ${cronPresets.map(([expr, lbl]) => `<span class="chip ${sc.cron===expr?'on':''}" onclick="document.getElementById('sc-cron').value='${expr}'">${lbl}</span>`).join('')}
+                  </div>
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Timezone (DST-aware)</label>
+                  <select id="sc-tz">
+                    ${tzOptions.map(tz => `<option value="${tz}" ${(sc.timezone || 'Europe/Madrid')===tz?'selected':''}>${tz}</option>`).join('')}
+                  </select>
+                  <div class="field" style="margin:10px 0 0">
+                    <label>Slack Channel ID (optional)</label>
+                    <input type="text" id="sc-channel" placeholder="e.g. C08K92... (blank = web)" value="${esc(sc.channel || '')}" />
+                  </div>
                 </div>
               </div>
-              <div class="field" style="margin:0">
-                <label>Slack Channel ID (optional)</label>
-                <input type="text" id="sc-channel" placeholder="e.g. C08K92... (blank = web only)" value="${esc(sc.channel || '')}" />
-                <label style="display:flex;align-items:center;gap:6px;margin-top:8px;text-transform:none;font-size:12px;color:var(--ink);cursor:pointer">
-                  <input type="checkbox" id="sc-enabled" style="width:auto" ${sc.enabled !== false ? 'checked' : ''} /> Enabled
-                </label>
+            ` : `
+              <div class="form-grid" style="margin-bottom:0">
+                <div class="field" style="margin:0">
+                  <label>Interval (seconds, min 60)</label>
+                  <input type="text" id="sc-interval" value="${esc(sc.interval_secs || 3600)}" />
+                  <div class="chip-grid" style="margin-top:6px">
+                    ${intervalPresets.map(([secs, lbl]) => `<span class="chip ${Number(sc.interval_secs)===secs?'on':''}" onclick="document.getElementById('sc-interval').value=${secs}">${lbl}</span>`).join('')}
+                  </div>
+                </div>
+                <div class="field" style="margin:0">
+                  <label>Slack Channel ID (optional)</label>
+                  <input type="text" id="sc-channel" placeholder="e.g. C08K92... (blank = web)" value="${esc(sc.channel || '')}" />
+                </div>
               </div>
-            </div>
+            `}
           </div>
         </div>
 
@@ -2412,15 +2493,35 @@ function renderSchedulesView(c) {
     </div>
   `;
 }
+function switchScheduleMode(toCron) {
+  const cur = activeScheduleObj();
+  STATE.scheduleDraft = {
+    ...cur,
+    id: document.getElementById('sc-id')?.value ?? cur.id,
+    prompt: document.getElementById('sc-prompt')?.value ?? cur.prompt,
+    agent_name: document.getElementById('sc-agent')?.value || '',
+    channel: document.getElementById('sc-channel')?.value ?? cur.channel,
+    enabled: document.getElementById('sc-enabled')?.checked ?? cur.enabled,
+    cron: toCron ? (cur.cron || '0 9 * * 1-5') : null,
+    timezone: cur.timezone || 'Europe/Madrid',
+    interval_secs: cur.interval_secs || 3600
+  };
+  render();
+}
 function startNewSchedule() {
-  STATE.scheduleDraft = { id: '', prompt: '', agent_name: '', channel: '', interval_secs: 3600, enabled: true, run_count: 0 };
+  STATE.scheduleDraft = { id: '', prompt: '', agent_name: '', channel: '', interval_secs: 3600, cron: '0 9 * * 1-5', timezone: 'Europe/Madrid', enabled: true, run_count: 0 };
   render();
   setTimeout(() => document.getElementById('sc-id')?.focus(), 20);
 }
 async function saveSchedule() {
   const id = (document.getElementById('sc-id').value || '').trim();
   const prompt = (document.getElementById('sc-prompt').value || '').trim();
-  const interval = parseInt(document.getElementById('sc-interval').value, 10) || 3600;
+  const cronEl = document.getElementById('sc-cron');
+  const tzEl = document.getElementById('sc-tz');
+  const intEl = document.getElementById('sc-interval');
+  const cron = cronEl ? (cronEl.value || '').trim() || null : null;
+  const timezone = tzEl ? tzEl.value : 'Europe/Madrid';
+  const interval = intEl ? (parseInt(intEl.value, 10) || 3600) : 0;
   const agent = document.getElementById('sc-agent').value || null;
   const channel = (document.getElementById('sc-channel').value || '').trim();
   const enabled = !!document.getElementById('sc-enabled').checked;
@@ -2431,7 +2532,10 @@ async function saveSchedule() {
       prompt,
       agent_name: agent,
       channel,
-      interval_secs: Math.max(60, interval),
+      interval_secs: cron ? 0 : Math.max(60, interval),
+      cron,
+      timezone,
+      tz_offset_mins: 0,
       enabled
     });
     STATE.selectedSchedule = id.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');

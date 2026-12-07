@@ -9,7 +9,7 @@ use djinn_proto::{
     AgentDef, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID,
     IndexMsg, IndexQuery, MemoryEntry, PageEntry, SCHEDULER_CLASS, SCHEDULER_ID, SESSION_CLASS,
     ScheduleDef, SchedulerQuery, SchedulerReply, SessionMsg, SessionQuery, SessionSnapshot,
-    SessionSummary, SkillDef, WORKER_NAME_DEFAULT,
+    SessionSummary, SkillDef, SlackAttachmentRef, WORKER_NAME_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -865,15 +865,41 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
         && let Some(ev) = env.event
         && matches!(ev.kind.as_str(), "app_mention" | "message")
         && ev.bot_id.is_none()
-        && ev.subtype.is_none()
-        && let (Some(channel), Some(ts), Some(raw_text)) = (ev.channel, ev.ts, ev.text)
+        && (ev.subtype.is_none() || ev.subtype.as_deref() == Some("file_share"))
+        && let (Some(channel), Some(ts)) = (ev.channel, ev.ts)
     {
+        const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+        let attachments: Vec<SlackAttachmentRef> = ev
+            .files
+            .into_iter()
+            .filter(|f| f.size <= MAX_FILE_BYTES)
+            .filter_map(|f| {
+                let url = f
+                    .url_private_download
+                    .or(f.url_private)
+                    .filter(|u| u.starts_with("https://files.slack.com/"))?;
+                Some(SlackAttachmentRef {
+                    name: if f.name.is_empty() {
+                        "attachment".into()
+                    } else {
+                        f.name
+                    },
+                    mimetype: f.mimetype,
+                    url,
+                })
+            })
+            .take(4)
+            .collect();
+
         let is_dm = ev.channel_type.as_deref() == Some("im") || channel.starts_with('D');
         let is_mention = ev.kind == "app_mention";
         let should_route = is_mention || is_dm || ev.thread_ts.is_some();
         let only_if_active = !is_mention && !is_dm;
 
-        let text = strip_leading_mention(&raw_text);
+        let mut text = strip_leading_mention(ev.text.as_deref().unwrap_or(""));
+        if text.is_empty() && !attachments.is_empty() {
+            text = "Please inspect the attached file(s).".to_string();
+        }
         if should_route && !text.is_empty() {
             let dedupe_id = format!("{channel}:{ts}");
             let msg_ts = ts.clone();
@@ -891,6 +917,7 @@ fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cm
                 parent_session_id: None,
                 inline_soul_md: None,
                 message_ts: Some(msg_ts),
+                attachments,
             };
             let target = ObjectKey::new(worker, SESSION_CLASS, session_id);
             let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -989,6 +1016,7 @@ fn handle_slack_interactions(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> 
             parent_session_id: None,
             inline_soul_md: None,
             message_ts: None,
+            attachments: Vec::new(),
         };
         let target = ObjectKey::new(worker, SESSION_CLASS, val.session_id);
         let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -1081,6 +1109,7 @@ fn handle_api_message(
         parent_session_id: None,
         inline_soul_md: None,
         message_ts: None,
+        attachments: Vec::new(),
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -1156,6 +1185,7 @@ fn handle_api_event(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cmd> 
         parent_session_id: None,
         inline_soul_md: None,
         message_ts: None,
+        attachments: Vec::new(),
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();
@@ -1263,6 +1293,7 @@ fn handle_github_webhook(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<
         parent_session_id: None,
         inline_soul_md: None,
         message_ts: None,
+        attachments: Vec::new(),
     };
     let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
     let payload = serde_json::to_vec(&msg).unwrap_or_default();

@@ -304,18 +304,20 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "schedule_upsert",
-            "description": "Create or update a recurring scheduled prompt (driven by Alakir DO alarms). Set channel to a Slack channel ID to post results to Slack.",
+            "description": "Create or update a recurring scheduled prompt (driven by Alakir DO alarms). Supports either a 5-field wall-clock cron expression (e.g. '0 9 * * 1-5') with timezone (e.g. 'Europe/Madrid') OR interval_secs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Short slug id (e.g. morning-digest)" },
-                    "prompt": { "type": "string", "description": "Prompt to execute on each interval" },
-                    "interval_secs": { "type": "integer", "description": "Interval in seconds (minimum 60; e.g. 3600 = hourly, 86400 = daily)" },
+                    "prompt": { "type": "string", "description": "Prompt to execute on each fire" },
+                    "cron": { "type": "string", "description": "Optional 5-field wall-clock cron ('min hour dom month dow', e.g. '0 9 * * *')" },
+                    "timezone": { "type": "string", "description": "Timezone for cron (e.g. 'Europe/Madrid', 'UTC', 'America/New_York')" },
+                    "interval_secs": { "type": "integer", "description": "Interval in seconds when cron is omitted (minimum 60)" },
                     "agent": { "type": "string", "description": "Optional agent persona name" },
                     "channel": { "type": "string", "description": "Optional Slack channel ID to post output to" },
                     "enabled": { "type": "boolean", "description": "Defaults to true" }
                 },
-                "required": ["id", "prompt", "interval_secs"]
+                "required": ["id", "prompt"]
             }
         },
         {
@@ -456,6 +458,7 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
                 parent_session_id: (!ctx.session_id.is_empty()).then(|| ctx.session_id.clone()),
                 inline_soul_md: soul_md,
                 message_ts: None,
+                attachments: Vec::new(),
             };
             let payload = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
             ctx.sock
@@ -610,13 +613,16 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
             other => Err(format!("unexpected reply: {other:?}")),
         },
         "schedule_upsert" => {
+            let cron = opt_str(args, "cron");
             let sched = ScheduleDef {
                 id: req_str(args, "id")?,
                 prompt: req_str(args, "prompt")?,
                 interval_secs: args
                     .get("interval_secs")
                     .and_then(Value::as_u64)
-                    .unwrap_or(3600),
+                    .unwrap_or(if cron.is_some() { 0 } else { 3600 }),
+                cron,
+                timezone: opt_str(args, "timezone").unwrap_or_else(|| "Europe/Madrid".into()),
                 agent_name: opt_str(args, "agent"),
                 channel: opt_str(args, "channel").unwrap_or_default(),
                 enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),

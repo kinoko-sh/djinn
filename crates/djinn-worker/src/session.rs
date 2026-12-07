@@ -12,9 +12,10 @@ use alakir_sdk::{
     Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx,
 };
 use djinn_proto::{
-    CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID, IndexMsg,
-    PendingQuestion, QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery, SessionSnapshot,
-    SessionStatus, SessionSummary, Turn, TurnContext, TurnInput, TurnRole, WORKER_NAME_DEFAULT,
+    AttachmentBlob, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID,
+    IndexMsg, PendingQuestion, QueuedMessage, RUNNER_JOB_NAME, SessionMsg, SessionQuery,
+    SessionSnapshot, SessionStatus, SessionSummary, SlackAttachmentRef, Turn, TurnContext,
+    TurnInput, TurnRole, WORKER_NAME_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,10 +40,37 @@ struct ActiveRun {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PendingEffect {
-    HydrateContext { run_id: String, prompt: String },
-    StoreTurnInput { run_id: String },
-    SpawnJob { run_id: String },
-    PostSlackReply { run_id: String },
+    HydrateContext {
+        run_id: String,
+        prompt: String,
+        #[serde(default)]
+        attachments: Vec<SlackAttachmentRef>,
+    },
+    FetchAttachment {
+        run_id: String,
+        prompt: String,
+        turn_ctx: TurnContext,
+        current: SlackAttachmentRef,
+        remaining: Vec<SlackAttachmentRef>,
+        collected: Vec<AttachmentBlob>,
+    },
+    StoreAttachment {
+        run_id: String,
+        prompt: String,
+        turn_ctx: TurnContext,
+        current: SlackAttachmentRef,
+        remaining: Vec<SlackAttachmentRef>,
+        collected: Vec<AttachmentBlob>,
+    },
+    StoreTurnInput {
+        run_id: String,
+    },
+    SpawnJob {
+        run_id: String,
+    },
+    PostSlackReply {
+        run_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +193,7 @@ impl Actor for SessionActor {
                         agent_name,
                         parent_session_id,
                         inline_soul_md,
+                        attachments,
                     }) => {
                         if let Some(p) = parent_session_id.filter(|s| !s.is_empty()) {
                             state.parent_session_id = Some(p);
@@ -183,6 +212,7 @@ impl Actor for SessionActor {
                             reply_to_slack,
                             only_if_active,
                             agent_name,
+                            attachments,
                             ctx,
                             &mut cmds,
                         );
@@ -234,6 +264,7 @@ impl Actor for SessionActor {
                             to_slack,
                             false,
                             None,
+                            Vec::new(),
                             ctx,
                             &mut cmds,
                         );
@@ -352,6 +383,7 @@ fn handle_user_message(
     reply_to_slack: bool,
     only_if_active: bool,
     agent_name: Option<String>,
+    attachments: Vec<SlackAttachmentRef>,
     ctx: &mut Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -412,6 +444,7 @@ fn handle_user_message(
             text: clean_text,
             at_ms: ctx.now_ms(),
             message_ts,
+            attachments,
         });
         emit_index_upsert(state, ctx, cmds);
         return;
@@ -430,11 +463,17 @@ fn handle_user_message(
         num_turns: None,
         duration_ms: None,
     });
-    start_turn(state, clean_text, ctx, cmds);
+    start_turn(state, clean_text, attachments, ctx, cmds);
     emit_index_upsert(state, ctx, cmds);
 }
 
-fn start_turn(state: &mut SessionState, prompt: String, ctx: &mut Ctx, cmds: &mut Vec<Cmd>) {
+fn start_turn(
+    state: &mut SessionState,
+    prompt: String,
+    attachments: Vec<SlackAttachmentRef>,
+    ctx: &mut Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
     let run_id = ctx.uuid_v4();
     state.active = Some(ActiveRun {
         run_id: run_id.clone(),
@@ -457,8 +496,54 @@ fn start_turn(state: &mut SessionState, prompt: String, ctx: &mut Ctx, cmds: &mu
         agent_name: state.agent_name.clone(),
     })
     .unwrap_or_default();
-    let eff_id = state.alloc_effect(PendingEffect::HydrateContext { run_id, prompt });
+    let eff_id = state.alloc_effect(PendingEffect::HydrateContext {
+        run_id,
+        prompt,
+        attachments,
+    });
     cmds.push(Cmd::call_do(eff_id, target, payload, Some(5_000)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_attachments(
+    state: &mut SessionState,
+    run_id: String,
+    prompt: String,
+    turn_ctx: TurnContext,
+    mut remaining: Vec<SlackAttachmentRef>,
+    collected: Vec<AttachmentBlob>,
+    ctx: &Ctx,
+    cmds: &mut Vec<Cmd>,
+) {
+    let Some(token) = ctx.env("SLACK_BOT_TOKEN").filter(|s| !s.is_empty()) else {
+        store_turn_input(state, run_id, prompt, turn_ctx, collected, ctx, cmds);
+        return;
+    };
+    if remaining.is_empty() {
+        store_turn_input(state, run_id, prompt, turn_ctx, collected, ctx, cmds);
+        return;
+    }
+    let current = remaining.remove(0);
+    let url = current.url.clone();
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".to_string(), format!("Bearer {token}"));
+    let eff_id = state.alloc_effect(PendingEffect::FetchAttachment {
+        run_id,
+        prompt,
+        turn_ctx,
+        current,
+        remaining,
+        collected,
+    });
+    cmds.push(Cmd::HttpFetch {
+        id: eff_id,
+        method: "GET".into(),
+        url,
+        headers,
+        body: Vec::new(),
+        timeout_ms: Some(15_000),
+        detached: false,
+    });
 }
 
 fn store_turn_input(
@@ -466,6 +551,7 @@ fn store_turn_input(
     run_id: String,
     prompt: String,
     turn_ctx: TurnContext,
+    attachments: Vec<AttachmentBlob>,
     ctx: &Ctx,
     cmds: &mut Vec<Cmd>,
 ) {
@@ -515,6 +601,7 @@ fn store_turn_input(
         system_prompt,
         skills: turn_ctx.skills,
         memories: turn_ctx.memories,
+        attachments,
     };
     let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
     if let Some(active) = state.active.as_mut() {
@@ -535,7 +622,11 @@ fn handle_effect_result(
         return;
     };
     match pending {
-        PendingEffect::HydrateContext { run_id, prompt } => {
+        PendingEffect::HydrateContext {
+            run_id,
+            prompt,
+            attachments,
+        } => {
             if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
                 return;
             }
@@ -556,7 +647,82 @@ fn handle_effect_result(
                 }
                 _ => TurnContext::default(),
             };
-            store_turn_input(state, run_id, prompt, turn_ctx, ctx, cmds);
+            advance_attachments(
+                state,
+                run_id,
+                prompt,
+                turn_ctx,
+                attachments,
+                Vec::new(),
+                ctx,
+                cmds,
+            );
+        }
+        PendingEffect::FetchAttachment {
+            run_id,
+            prompt,
+            turn_ctx,
+            current,
+            remaining,
+            collected,
+        } => {
+            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                return;
+            }
+            match result {
+                EffectOutput::Http { status, body, .. }
+                    if (200..300).contains(&status) && !body.is_empty() =>
+                {
+                    let eff_id = state.alloc_effect(PendingEffect::StoreAttachment {
+                        run_id,
+                        prompt,
+                        turn_ctx,
+                        current,
+                        remaining,
+                        collected,
+                    });
+                    cmds.push(Cmd::cas_put(eff_id, body));
+                }
+                other => {
+                    ctx.warn(format!(
+                        "slack attachment '{}' fetch failed (skipping): {other:?}",
+                        current.name
+                    ));
+                    advance_attachments(
+                        state, run_id, prompt, turn_ctx, remaining, collected, ctx, cmds,
+                    );
+                }
+            }
+        }
+        PendingEffect::StoreAttachment {
+            run_id,
+            prompt,
+            turn_ctx,
+            current,
+            remaining,
+            mut collected,
+        } => {
+            if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
+                return;
+            }
+            match result {
+                EffectOutput::CasPutOk { digest } => {
+                    collected.push(AttachmentBlob {
+                        name: current.name,
+                        mimetype: current.mimetype,
+                        cas_digest: digest,
+                    });
+                }
+                other => {
+                    ctx.warn(format!(
+                        "slack attachment '{}' CAS put failed (skipping): {other:?}",
+                        current.name
+                    ));
+                }
+            }
+            advance_attachments(
+                state, run_id, prompt, turn_ctx, remaining, collected, ctx, cmds,
+            );
         }
         PendingEffect::StoreTurnInput { run_id } => {
             if !state.active.as_ref().is_some_and(|a| a.run_id == run_id) {
@@ -962,10 +1128,12 @@ fn finish_run(
     if !state.queue.is_empty() {
         let queued = std::mem::take(&mut state.queue);
         let mut prompt_parts = Vec::with_capacity(queued.len());
+        let mut attachments = Vec::new();
         for q in queued {
             if let Some(ts) = q.message_ts.filter(|s| !s.is_empty()) {
                 state.active_message_ts.push(ts);
             }
+            attachments.extend(q.attachments);
             prompt_parts.push(q.text.clone());
             state.turns.push(Turn {
                 role: TurnRole::User,
@@ -979,7 +1147,7 @@ fn finish_run(
             });
         }
         let coalesced = prompt_parts.join("\n\n");
-        start_turn(state, coalesced, ctx, cmds);
+        start_turn(state, coalesced, attachments, ctx, cmds);
     }
 
     emit_index_upsert(state, ctx, cmds);
@@ -1069,6 +1237,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert_eq!(h.state.status(), SessionStatus::Running);
         assert_eq!(h.state.agent_name.as_deref(), Some("reviewer"));
@@ -1106,6 +1275,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert!(dup.is_empty());
 
@@ -1145,6 +1315,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         h.send(cast_msg(&SessionMsg::UserMessage {
             event_id: "Ev3".into(),
@@ -1158,6 +1329,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert_eq!(h.state.queue.len(), 2);
 
@@ -1224,6 +1396,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         let alarm_tag = cmds
             .iter()
@@ -1266,6 +1439,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let cas_id = cmds
@@ -1317,6 +1491,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert!(cmds.is_empty());
         assert!(h.state.turns.is_empty());
@@ -1334,6 +1509,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert!(!cmds.is_empty());
         assert_eq!(h.state.status(), SessionStatus::Running);
@@ -1351,6 +1527,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert_eq!(h.state.queue.len(), 1);
     }
@@ -1371,6 +1548,7 @@ mod tests {
             agent_name: Some("auditor".into()),
             parent_session_id: Some("C1:1700.1".into()),
             inline_soul_md: Some("Focus only on SQL injection".into()),
+            attachments: Vec::new(),
         }));
         let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let run_id = cmds
@@ -1438,6 +1616,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         let cmds = complete_hydrate(&mut h, &cmds, TurnContext::default());
         let run_id = cmds
@@ -1478,6 +1657,7 @@ mod tests {
             agent_name: None,
             parent_session_id: None,
             inline_soul_md: None,
+            attachments: Vec::new(),
         }));
         assert_eq!(h.state.status(), SessionStatus::Idle);
         assert!(h.state.pending_question.is_none());

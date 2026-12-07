@@ -15,6 +15,24 @@ pub const SCHEDULER_ID: &str = "main";
 pub const DB_NAME_DEFAULT: &str = "djinn";
 pub const RUNNER_JOB_NAME: &str = "djinn-runner";
 
+/// Reference to a Slack-hosted file/image attached to an incoming message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlackAttachmentRef {
+    pub name: String,
+    #[serde(default)]
+    pub mimetype: String,
+    pub url: String,
+}
+
+/// Content-addressed attachment hydrated into the runner workdir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentBlob {
+    pub name: String,
+    #[serde(default)]
+    pub mimetype: String,
+    pub cas_digest: String,
+}
+
 /// Inbound message delivered via `CastDo` to `Session/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionMsg {
@@ -42,6 +60,9 @@ pub enum SessionMsg {
         /// Exact Slack message timestamp (`ev.ts`) used for ack/done emoji reactions.
         #[serde(default)]
         message_ts: Option<String>,
+        /// Optional Slack file/image attachments to download into CAS for this turn.
+        #[serde(default)]
+        attachments: Vec<SlackAttachmentRef>,
     },
     /// Live mid-turn progress update emitted by the runner's `progress` MCP tool.
     Progress { run_id: String, text: String },
@@ -175,8 +196,18 @@ pub struct ScheduleDef {
     /// Optional Slack channel ID to post results to; blank runs as a web session.
     #[serde(default)]
     pub channel: String,
-    /// Interval in seconds (clamped to >= 60).
+    /// Interval in seconds (used when `cron` is `None`; clamped to >= 60).
+    #[serde(default)]
     pub interval_secs: u64,
+    /// Optional 5-field wall-clock cron expression (`min hour dom month dow`, e.g. `"0 9 * * 1-5"`).
+    #[serde(default)]
+    pub cron: Option<String>,
+    /// IANA timezone name for wall-clock cron (e.g. `"Europe/Madrid"`, `"UTC"`, `"America/New_York"`).
+    #[serde(default)]
+    pub timezone: String,
+    /// Fallback UTC offset in minutes when `timezone` is blank or unrecognized.
+    #[serde(default)]
+    pub tz_offset_mins: i32,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -291,6 +322,8 @@ pub struct TurnInput {
     pub skills: Vec<SkillDef>,
     #[serde(default)]
     pub memories: Vec<MemoryEntry>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentBlob>,
 }
 
 /// Immutable CBOR archive of harness session files stored in S3 CAS.
@@ -339,6 +372,8 @@ pub struct QueuedMessage {
     pub at_ms: u64,
     #[serde(default)]
     pub message_ts: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<SlackAttachmentRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

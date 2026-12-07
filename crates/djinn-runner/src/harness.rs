@@ -458,6 +458,7 @@ mod tests {
             system_prompt: None,
             skills: vec![],
             memories: vec![],
+            attachments: vec![],
         };
         let out1 = h.run(&input, None).unwrap();
         assert_eq!(out1.reply, "echo (turn 1): hi");

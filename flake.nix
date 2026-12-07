@@ -204,7 +204,10 @@
                   }
                 ];
                 jobs = [ "djinn-runner" ];
-                egress = [ "slack.com" ];
+                egress = [
+                  "slack.com"
+                  "files.slack.com"
+                ];
               };
             };
 

@@ -201,6 +201,20 @@ pub struct SlackEnvelope {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct SlackFile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mimetype: String,
+    #[serde(default)]
+    pub url_private_download: Option<String>,
+    #[serde(default)]
+    pub url_private: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct SlackEvent {
     #[serde(rename = "type")]
     pub kind: String,
@@ -220,6 +234,8 @@ pub struct SlackEvent {
     pub bot_id: Option<String>,
     #[serde(default)]
     pub subtype: Option<String>,
+    #[serde(default)]
+    pub files: Vec<SlackFile>,
 }
 
 /// Strip leading `<@U12345>` mention prefix when someone @mentions the bot.

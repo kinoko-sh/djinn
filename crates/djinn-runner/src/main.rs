@@ -74,7 +74,7 @@ fn run_turn(
     let raw_input = sock
         .cas_get(&input_cas)
         .map_err(|e| (None, format!("fetch INPUT_CAS {input_cas}: {e}")))?;
-    let input: TurnInput =
+    let mut input: TurnInput =
         serde_json::from_slice(&raw_input).map_err(|e| (None, format!("decode TurnInput: {e}")))?;
 
     let target = (
@@ -82,6 +82,57 @@ fn run_turn(
         input.session_id.clone(),
         input.run_id.clone(),
     );
+
+    if !input.attachments.is_empty() {
+        let work_dir = std::env::var("DJINN_WORK_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("djinn-work"));
+        let att_dir = work_dir.join(".djinn-attachments");
+        let _ = std::fs::create_dir_all(&att_dir);
+        let mut saved = Vec::new();
+        for (idx, att) in input.attachments.iter().enumerate() {
+            match sock.cas_get(&att.cas_digest) {
+                Ok(bytes) => {
+                    let safe: String = att
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let safe = safe.trim_matches('.');
+                    let fname = if safe.is_empty() {
+                        format!("attachment-{idx}")
+                    } else {
+                        format!("{idx}-{safe}")
+                    };
+                    let path = att_dir.join(&fname);
+                    if std::fs::write(&path, &bytes).is_ok() {
+                        saved.push(format!(
+                            "- .djinn-attachments/{fname} ({}, {} bytes)",
+                            if att.mimetype.is_empty() {
+                                "application/octet-stream"
+                            } else {
+                                &att.mimetype
+                            },
+                            bytes.len()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("djinn-runner: failed to fetch attachment {}: {e}", att.name);
+                }
+            }
+        }
+        if !saved.is_empty() {
+            input.prompt.push_str("\n\n[Attached files saved in workdir — use the Read tool to inspect images/files:]\n");
+            input.prompt.push_str(&saved.join("\n"));
+        }
+    }
 
     let prior_archive = match &input.session_cas {
         Some(digest) if !digest.is_empty() => {

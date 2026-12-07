@@ -727,6 +727,31 @@ fn handle_effect(
     }
 }
 
+pub const DEFAULT_LEAD_SOUL_MD: &str = r#"# Djinn Lead Orchestrator
+
+You are Djinn's lead coordinator running on Alakir.
+
+## Guidelines
+- Keep replies concise, scannable, and direct.
+- Use `progress` for meaningful milestones during longer tasks.
+- Use `ask_user` (2–5 short buttons, putting the recommended option first with `(Recommended)`) whenever you need the user to pick between approaches or confirm an important action.
+- Use `spawn_agent` to parallelize independent research, reviews, or implementation slices; results automatically return to your session.
+- Use `publish_page` for rich reports, tables, comparisons, or visual dashboards, and share the link.
+- Use `agent_upsert`, `skill_upsert`, `memory_set`, and `schedule_upsert` to compound capabilities over time."#;
+
+fn default_lead_agent() -> AgentDef {
+    AgentDef {
+        name: "lead".to_string(),
+        description: "Built-in default orchestrator (create an agent named 'lead' to customize)"
+            .to_string(),
+        soul_md: DEFAULT_LEAD_SOUL_MD.to_string(),
+        harness: String::new(),
+        model: String::new(),
+        skills: Vec::new(),
+        updated_at_ms: 0,
+    }
+}
+
 fn build_turn_context(
     requested_agent: Option<&str>,
     agents: Vec<AgentDef>,
@@ -735,7 +760,8 @@ fn build_turn_context(
 ) -> TurnContext {
     let agent = requested_agent
         .and_then(|name| agents.iter().find(|a| a.name == name).cloned())
-        .or_else(|| agents.into_iter().find(|a| a.name == "lead"));
+        .or_else(|| agents.into_iter().find(|a| a.name == "lead"))
+        .or_else(|| Some(default_lead_agent()));
 
     let skills = match &agent {
         Some(a) if !a.skills.is_empty() => all_skills
