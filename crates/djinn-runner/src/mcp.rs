@@ -380,11 +380,12 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn normalize_lease_name(raw: &str) -> String {
-    if raw.starts_with("djinn/") {
+fn normalize_lease_name(worker: &str, raw: &str) -> String {
+    let prefix = format!("{worker}/");
+    if raw.starts_with(&prefix) {
         raw.to_string()
     } else {
-        format!("djinn/{raw}")
+        format!("{prefix}{raw}")
     }
 }
 
@@ -643,13 +644,13 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
             }
         }
         "lease_acquire" => {
-            let lease_name = normalize_lease_name(&req_str(args, "name")?);
+            let lease_name = normalize_lease_name(&ctx.worker, &req_str(args, "name")?);
             let ttl_ms = args
                 .get("ttl_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(60_000)
                 .clamp(5_000, 600_000);
-            let holder = format!("djinn:{}", ctx.run_id);
+            let holder = format!("{}:{}", ctx.worker, ctx.run_id);
             let res = ctx
                 .sock
                 .lease_acquire(&lease_name, &holder, ttl_ms)
@@ -657,12 +658,12 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
         "lease_release" => {
-            let lease_name = normalize_lease_name(&req_str(args, "name")?);
+            let lease_name = normalize_lease_name(&ctx.worker, &req_str(args, "name")?);
             let fence_token = args
                 .get("fence_token")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "missing integer 'fence_token'".to_string())?;
-            let holder = format!("djinn:{}", ctx.run_id);
+            let holder = format!("{}:{}", ctx.worker, ctx.run_id);
             let res = ctx
                 .sock
                 .lease_release(&lease_name, &holder, fence_token)

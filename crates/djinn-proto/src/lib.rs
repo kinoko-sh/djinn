@@ -6,14 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub const WORKER_NAME_DEFAULT: &str = "djinn";
 pub const SESSION_CLASS: &str = "Session";
-pub const INDEX_CLASS: &str = "Index";
 pub const INDEX_ID: &str = "main";
 pub const CATALOG_CLASS: &str = "Catalog";
 pub const CATALOG_ID: &str = "main";
 pub const SCHEDULER_CLASS: &str = "Scheduler";
 pub const SCHEDULER_ID: &str = "main";
-pub const DB_NAME_DEFAULT: &str = "djinn";
-pub const RUNNER_JOB_NAME: &str = "djinn-runner";
 
 /// Reference to a Slack-hosted file/image attached to an incoming message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

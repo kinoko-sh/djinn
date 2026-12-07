@@ -1,5 +1,5 @@
 //! `Catalog` Durable Object (`Catalog/main`) — single typed boundary over Mini-Neon Postgres
-//! (`djinn` database) for dynamic `agents`, `skills`, `memories`, and `pages`.
+//! (logical `main` database) for dynamic `agents`, `skills`, `memories`, and `pages`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,12 +18,14 @@ const DDL_STMTS: [&str; 4] = [
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WaitingCall {
+    #[serde(alias = "call_id")]
     reply: Reply<CatalogReply>,
     query: CatalogQuery,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HydrateJoin {
+    #[serde(alias = "call_id")]
     reply: Option<Reply<CatalogReply>>,
     agent_name: Option<String>,
     agents: Option<Vec<AgentDef>>,
@@ -54,6 +56,7 @@ pub struct CatalogState {
     init_in_flight: bool,
     init_remaining: usize,
     init_waiters: Vec<WaitingCall>,
+    #[serde(default, alias = "next_id")]
     next_join_id: u64,
     hydrates: BTreeMap<u64, HydrateJoin>,
     #[serde(default)]

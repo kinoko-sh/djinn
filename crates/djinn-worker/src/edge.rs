@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use alakir_sdk::{
     CasGetResult, CasPutResult, Ctx, DoResult, ElmActor, ElmCmd, HttpReply, HttpRequest,
-    HttpResponse, actor,
+    HttpResponse, actor, percent_decode,
 };
 use djinn_proto::{
     AgentDef, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_ID, IndexMsg, IndexQuery, MemoryEntry,
@@ -1156,34 +1156,6 @@ fn percent_decode_form(s: &str) -> String {
     percent_decode(&s.replace('+', " "))
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alakir_sdk::{Cmd, EffectOutput, Msg, ObjectKey, TestHarness};
@@ -1312,6 +1284,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp.status, 500);
+
+        // Empty-string secrets must still fail closed (never allow empty bearer/HMAC).
+        h.env.insert("DJINN_UI_TOKEN".into(), String::new());
+        h.env.insert("GITHUB_WEBHOOK_SECRET".into(), String::new());
+        let cmds = h.send(Msg::Http(HttpRequest::post(
+            10,
+            "/login",
+            b"token=".to_vec(),
+        )));
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 500);
+        let cmds = h.send(Msg::Http(HttpRequest::post(
+            11,
+            "/hooks/github",
+            b"{}".to_vec(),
+        )));
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 503);
 
         h.env.insert("ALAKIR_API_TOKEN".into(), "secret-tok".into());
 
