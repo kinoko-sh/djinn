@@ -10,6 +10,8 @@ pub const INDEX_CLASS: &str = "Index";
 pub const INDEX_ID: &str = "main";
 pub const CATALOG_CLASS: &str = "Catalog";
 pub const CATALOG_ID: &str = "main";
+pub const SCHEDULER_CLASS: &str = "Scheduler";
+pub const SCHEDULER_ID: &str = "main";
 pub const DB_NAME_DEFAULT: &str = "djinn";
 pub const RUNNER_JOB_NAME: &str = "djinn-runner";
 
@@ -97,6 +99,7 @@ pub enum SessionQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexMsg {
     Upsert(SessionSummary),
+    Delete { id: String },
 }
 
 /// Request sent via `CallDo` to `Index/main`.
@@ -158,6 +161,50 @@ pub struct PageEntry {
     pub session_id: String,
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub is_public: bool,
+}
+
+/// Recurring scheduled prompt managed by `Scheduler/main` via Alakir DO alarms.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDef {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    /// Optional Slack channel ID to post results to; blank runs as a web session.
+    #[serde(default)]
+    pub channel: String,
+    /// Interval in seconds (clamped to >= 60).
+    pub interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub next_run_ms: u64,
+    #[serde(default)]
+    pub last_run_ms: Option<u64>,
+    #[serde(default)]
+    pub last_session_id: Option<String>,
+    #[serde(default)]
+    pub run_count: u64,
+}
+
+/// Typed RPC requests sent via `CallDo` to `Scheduler/main`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SchedulerQuery {
+    List,
+    Upsert(ScheduleDef),
+    Delete { id: String },
+    TriggerNow { id: String },
+}
+
+/// Typed RPC replies returned by `Scheduler/main`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SchedulerReply {
+    Ok,
+    Schedules(Vec<ScheduleDef>),
+    Triggered { session_id: String },
+    Err(String),
 }
 
 /// Hydrated per-turn dynamic context fetched from `Catalog/main` and snapshotted into CAS.
@@ -200,6 +247,10 @@ pub enum CatalogQuery {
     UpsertPage(PageEntry),
     DeletePage {
         slug: String,
+    },
+    SetPageVisibility {
+        slug: String,
+        is_public: bool,
     },
     HydrateTurn {
         #[serde(default)]

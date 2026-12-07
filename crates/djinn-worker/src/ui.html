@@ -587,6 +587,10 @@
         <span class="nav-left"><span class="nav-ico">▤</span><span class="nav-name">Sessions</span></span>
         <span class="nav-meta" id="sb-sessions-cnt">0</span>
       </div>
+      <div class="nav-item" data-view="schedules" onclick="nav('schedules')">
+        <span class="nav-left"><span class="nav-ico">◷</span><span class="nav-name">Schedules</span></span>
+        <span class="nav-meta" id="sb-schedules-cnt">0</span>
+      </div>
       <div class="nav-item" data-view="pages" onclick="nav('pages')">
         <span class="nav-left"><span class="nav-ico">◫</span><span class="nav-name">Pages</span></span>
         <span class="nav-meta" id="sb-pages-cnt">0</span>
@@ -716,15 +720,18 @@ const DATA = {
   skills: [],
   memories: [],
   pages: [],
+  schedules: [],
   pageHtmlCache: {},     // slug -> raw HTML string
   loaded: false
 };
 
 const STATE = {
-  view: 'overview',      // overview | sessions | session | agents | skills | memories | pages
+  view: 'overview',      // overview | sessions | session | schedules | agents | skills | memories | pages
   sessionId: null,
   sessionFilter: 'all',  // all | running | idle | slack | web
   sessionSearch: '',
+  selectedSchedule: null,
+  scheduleDraft: null,
   selectedAgent: null,
   agentDraft: null,
   agentPreview: false,
@@ -781,18 +788,20 @@ function setSyncState(ok, label) {
 }
 
 async function loadCatalogAndIndex() {
-  const [sessions, agents, skills, memories, pages] = await Promise.all([
+  const [sessions, agents, skills, memories, pages, schedules] = await Promise.all([
     apiFetch('/api/sessions'),
     apiFetch('/api/agents'),
     apiFetch('/api/skills'),
     apiFetch('/api/memories'),
-    apiFetch('/api/pages')
+    apiFetch('/api/pages'),
+    apiFetch('/api/schedules').catch(() => [])
   ]);
   DATA.sessions = Array.isArray(sessions) ? sessions : [];
   DATA.agents = Array.isArray(agents) ? agents : [];
   DATA.skills = Array.isArray(skills) ? skills : [];
   DATA.memories = Array.isArray(memories) ? memories : [];
   DATA.pages = Array.isArray(pages) ? pages : [];
+  DATA.schedules = Array.isArray(schedules) ? schedules : [];
   DATA.loaded = true;
 }
 
@@ -1027,6 +1036,7 @@ function routePath(view, id) {
   if (view === 'overview') return '/';
   if (view === 'sessions') return '/sessions';
   if (view === 'session' && id) return '/sessions/' + encodeURIComponent(id);
+  if (view === 'schedules') return '/schedules';
   if (view === 'agents') return '/agents';
   if (view === 'skills') return '/skills';
   if (view === 'memories') return '/memories';
@@ -1043,6 +1053,7 @@ function parseLocation() {
     STATE.sessionId = decodeURIComponent(path.slice('/sessions/'.length));
     return;
   }
+  if (path === '/schedules') { STATE.view = 'schedules'; return; }
   if (path === '/agents') { STATE.view = 'agents'; return; }
   if (path === '/skills') { STATE.view = 'skills'; return; }
   if (path === '/memories') { STATE.view = 'memories'; return; }
@@ -1053,6 +1064,7 @@ function parseLocation() {
 async function nav(view, id, skipPush) {
   STATE.view = view;
   if (view === 'session' && id) STATE.sessionId = id;
+  if (view === 'schedules' && id) { STATE.selectedSchedule = id; STATE.scheduleDraft = null; }
   if (view === 'pages' && id) { STATE.selectedPage = id; STATE.pageViewMode = 'preview'; }
   if (view === 'agents' && id) { STATE.selectedAgent = id; STATE.agentDraft = null; }
   if (view === 'skills' && id) { STATE.selectedSkill = id; STATE.skillDraft = null; }
@@ -1085,6 +1097,7 @@ function renderSidebar() {
 
   const roots = DATA.sessions.filter(s => !s.parent_session_id);
   document.getElementById('sb-sessions-cnt').textContent = roots.length;
+  document.getElementById('sb-schedules-cnt').textContent = DATA.schedules.length;
   document.getElementById('sb-pages-cnt').textContent = DATA.pages.length;
   document.getElementById('sb-agents-cnt').textContent = DATA.agents.length;
   document.getElementById('sb-skills-cnt').textContent = DATA.skills.length;
@@ -1121,6 +1134,8 @@ function renderCrumb() {
       ? `<span class="sep">/</span><a onclick="nav('session','${esc(parentId)}')">${esc(parentId)}</a>`
       : '';
     el.innerHTML = `<a onclick="nav('sessions')">Sessions</a>${parentCrumb}<span class="sep">/</span><span>${esc(STATE.sessionId || '')}</span>`;
+  } else if (STATE.view === 'schedules') {
+    el.innerHTML = `<span>Schedules</span> <span class="sub">· recurring DO alarms &amp; event triggers</span>`;
   } else if (STATE.view === 'agents') {
     el.innerHTML = `<span>Agents</span> <span class="sub">· personas, models &amp; SOUL.md</span>`;
   } else if (STATE.view === 'skills') {
@@ -1136,7 +1151,7 @@ function render() {
   renderSidebar();
   renderCrumb();
   const c = document.getElementById('app-content');
-  const isFlush = ['session', 'agents', 'skills', 'memories', 'pages'].includes(STATE.view);
+  const isFlush = ['session', 'schedules', 'agents', 'skills', 'memories', 'pages'].includes(STATE.view);
   c.className = isFlush ? 'content flush' : 'content';
 
   if (!DATA.loaded) {
@@ -1147,6 +1162,7 @@ function render() {
   if (STATE.view === 'overview') renderOverview(c);
   else if (STATE.view === 'sessions') renderSessionsList(c);
   else if (STATE.view === 'session') renderSessionDetail(c);
+  else if (STATE.view === 'schedules') renderSchedulesView(c);
   else if (STATE.view === 'agents') renderAgentsView(c);
   else if (STATE.view === 'skills') renderSkillsView(c);
   else if (STATE.view === 'memories') renderMemoriesView(c);
@@ -1646,6 +1662,7 @@ function renderSessionDetail(c) {
             <span class="mono mut" style="font-size:11.5px">${fmtCost(s.total_cost_micro_usd)}</span>
             ${s.status === 'running' ? `<button class="btn btn-sm btn-danger" onclick="cancelActiveRun()">Stop</button>` : ''}
             <button class="btn btn-sm ${STATE.showRawJson?'btn-on':''}" onclick="STATE.showRawJson=!STATE.showRawJson;render()">Snapshot JSON</button>
+            <button class="btn btn-sm" onclick="archiveSession('${esc(s.id)}')" title="Remove from session list">Archive</button>
           </div>
         </div>
 
@@ -1758,6 +1775,17 @@ async function cancelActiveRun() {
     await loadCatalogAndIndex();
     render();
   } catch (e) { setError('Cancel failed: ' + e.message); }
+}
+
+async function archiveSession(id) {
+  if (!confirm(`Archive session ${id} from the index?`)) return;
+  try {
+    await apiPostJson('/api/sessions/' + encodeURIComponent(id) + '/delete', {});
+    delete DATA.sessionCache[id];
+    toast(`Archived ${id}`);
+    await loadCatalogAndIndex();
+    nav('sessions');
+  } catch (e) { setError('Archive failed: ' + e.message); }
 }
 
 async function sendReply() {
@@ -2210,7 +2238,10 @@ function renderPagesView(c) {
         <div class="md-list-items">
           ${DATA.pages.map(item => `
             <div class="md-item ${p && item.slug===p.slug?'active':''}" onclick="selectPage('${esc(item.slug)}')">
-              <div class="md-item-title"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.slug)}</span></div>
+              <div class="md-item-title">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.slug)}</span>
+                <span class="badge ${item.is_public ? 'b-ok' : 'b-type'}">${item.is_public ? 'public' : 'private'}</span>
+              </div>
               <div class="md-item-desc">${esc(item.title || item.slug)}</div>
               <div class="md-item-meta"><span>${esc(relTime(item.updated_at_ms))}</span><span>·</span><span>${esc((item.cas_digest||'').slice(0,14))}…</span></div>
             </div>
@@ -2222,7 +2253,7 @@ function renderPagesView(c) {
         ${!p ? `<div class="empty-box">Select or publish an HTML page to preview it here.</div>` : `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
             <div style="min-width:0">
-              <h2 style="margin:0;font-size:17px">${esc(p.title || p.slug)}</h2>
+              <h2 style="margin:0;font-size:17px;display:flex;align-items:center;gap:8px">${esc(p.title || p.slug)} <span class="badge ${p.is_public ? 'b-ok' : 'b-mut'}">${p.is_public ? 'PUBLIC' : 'PRIVATE'}</span></h2>
               <div class="mono mut" style="font-size:11px;margin-top:2px">
                 /pages/${esc(p.slug)} · ${esc(p.cas_digest)}
                 ${p.session_id ? ` · <a style="cursor:pointer" onclick="nav('session','${esc(p.session_id)}')">source session →</a>` : ''}
@@ -2233,6 +2264,7 @@ function renderPagesView(c) {
                 <button class="fpill ${STATE.pageViewMode==='preview'?'active':''}" onclick="setPageMode('preview')">Live Preview</button>
                 <button class="fpill ${STATE.pageViewMode==='source'?'active':''}" onclick="setPageMode('source')">HTML Source</button>
               </div>
+              <button class="btn btn-sm ${p.is_public ? 'btn-on' : ''}" onclick="togglePagePublic('${esc(p.slug)}', ${!p.is_public})">${p.is_public ? 'Make Private' : 'Make Public'}</button>
               <a class="btn btn-sm" href="/pages/${encodeURIComponent(p.slug)}" target="_blank" rel="noopener">Open ↗</a>
               <button class="btn btn-sm" onclick="copyText(window.location.origin + '/pages/${encodeURIComponent(p.slug)}','page URL')">Copy URL</button>
               <button class="btn btn-sm btn-danger" onclick="deletePage('${esc(p.slug)}')">Delete</button>
@@ -2246,6 +2278,188 @@ function renderPagesView(c) {
       </div>
     </div>
   `;
+}
+
+async function togglePagePublic(slug, isPublic) {
+  try {
+    await apiPostJson('/api/pages/' + encodeURIComponent(slug) + '/visibility', { is_public: isPublic });
+    toast(isPublic ? `/pages/${slug} is now public` : `/pages/${slug} is now private`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Update visibility failed: ' + e.message); }
+}
+
+// ─── VIEW 8: SCHEDULES & EVENTS ────────────────────────────────────────────────
+function fmtInterval(secs) {
+  const s = Number(secs) || 0;
+  if (s >= 86400 && s % 86400 === 0) return `${s / 86400}d`;
+  if (s >= 3600 && s % 3600 === 0) return `${s / 3600}h`;
+  if (s >= 60 && s % 60 === 0) return `${s / 60}m`;
+  return `${s}s`;
+}
+function activeScheduleObj() {
+  if (STATE.scheduleDraft) return STATE.scheduleDraft;
+  const found = DATA.schedules.find(x => x.id === STATE.selectedSchedule) || DATA.schedules[0];
+  if (found) { STATE.selectedSchedule = found.id; return { ...found }; }
+  return { id: '', prompt: '', agent_name: '', channel: '', interval_secs: 3600, enabled: true, run_count: 0 };
+}
+function renderSchedulesView(c) {
+  const sc = activeScheduleObj();
+  const isNew = !DATA.schedules.some(x => x.id === sc.id);
+  const presets = [
+    [900, '15m'],
+    [3600, '1h'],
+    [21600, '6h'],
+    [86400, 'Daily'],
+    [604800, 'Weekly']
+  ];
+  const origin = window.location.origin;
+
+  c.innerHTML = `
+    <div class="md-split">
+      <div class="md-list">
+        <div class="md-list-top">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:12.5px">Schedules (${DATA.schedules.length})</strong>
+            <button class="btn btn-xs btn-ink" onclick="startNewSchedule()">+ New</button>
+          </div>
+        </div>
+        <div class="md-list-items">
+          ${DATA.schedules.map(item => `
+            <div class="md-item ${!isNew && item.id===sc.id?'active':''}" onclick="STATE.selectedSchedule='${esc(item.id)}';STATE.scheduleDraft=null;render()">
+              <div class="md-item-title">
+                <span>◷ ${esc(item.id)}</span>
+                <span class="badge ${item.enabled ? 'b-ok' : 'b-mut'}">${item.enabled ? 'every ' + fmtInterval(item.interval_secs) : 'paused'}</span>
+              </div>
+              <div class="md-item-desc">${esc(item.prompt)}</div>
+              <div class="md-item-meta">
+                <span>@${esc(item.agent_name || 'lead')}</span>
+                <span>·</span>
+                <span>${esc(item.channel || 'web')}</span>
+                <span>·</span>
+                <span>${item.run_count || 0} runs</span>
+              </div>
+            </div>
+          `).join('') || `<div class="mut" style="padding:14px;font-size:12px">No schedules yet. Create one here or ask Djinn in Slack via <code>schedule_upsert</code>.</div>`}
+        </div>
+      </div>
+
+      <div class="md-detail">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2 style="margin:0;font-size:18px">${sc.id ? esc(sc.id) : 'New Schedule'}</h2>
+            <div class="mono mut" style="font-size:11.5px;margin-top:2px">
+              Driven by Alakir DO alarms (<code>Scheduler/main</code>)
+              ${sc.last_session_id ? ` · last run: <a style="cursor:pointer" onclick="nav('session','${esc(sc.last_session_id)}')">${esc(sc.last_session_id)} →</a>` : ''}
+            </div>
+          </div>
+          <div style="display:flex;gap:8px">
+            ${!isNew ? `<button class="btn btn-sm" onclick="triggerScheduleNow('${esc(sc.id)}')">Run Now ▶</button>` : ''}
+            ${!isNew ? `<button class="btn btn-sm btn-danger" onclick="deleteSchedule('${esc(sc.id)}')">Delete</button>` : ''}
+            <button class="btn btn-sm btn-ink" onclick="saveSchedule()">Save Schedule</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-body">
+            <div class="form-grid">
+              <div class="field" style="margin:0">
+                <label>Schedule ID</label>
+                <input type="text" id="sc-id" placeholder="e.g. morning-digest" value="${esc(sc.id)}" />
+              </div>
+              <div class="field" style="margin:0">
+                <label>Agent Persona</label>
+                <select id="sc-agent">
+                  <option value="">default (@lead)</option>
+                  ${DATA.agents.map(a => `<option value="${esc(a.name)}" ${sc.agent_name===a.name?'selected':''}>@${esc(a.name)}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            <div class="form-grid" style="margin-top:12px">
+              <div class="field" style="margin:0">
+                <label>Interval (seconds, min 60)</label>
+                <input type="text" id="sc-interval" value="${esc(sc.interval_secs || 3600)}" />
+                <div class="chip-grid" style="margin-top:6px">
+                  ${presets.map(([secs, lbl]) => `<span class="chip ${Number(sc.interval_secs)===secs?'on':''}" onclick="document.getElementById('sc-interval').value=${secs}">${lbl}</span>`).join('')}
+                </div>
+              </div>
+              <div class="field" style="margin:0">
+                <label>Slack Channel ID (optional)</label>
+                <input type="text" id="sc-channel" placeholder="e.g. C08K92... (blank = web only)" value="${esc(sc.channel || '')}" />
+                <label style="display:flex;align-items:center;gap:6px;margin-top:8px;text-transform:none;font-size:12px;color:var(--ink);cursor:pointer">
+                  <input type="checkbox" id="sc-enabled" style="width:auto" ${sc.enabled !== false ? 'checked' : ''} /> Enabled
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><span class="panel-title">Scheduled Prompt</span><span class="panel-meta">executed on each alarm</span></div>
+          <div class="panel-body" style="padding:12px">
+            <textarea class="code-editor" style="min-height:170px" id="sc-prompt" placeholder="What should Djinn do on this schedule?">${esc(sc.prompt || '')}</textarea>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><span class="panel-title">Event Webhooks</span><span class="panel-meta">external triggers</span></div>
+          <div class="panel-body">
+            <div class="kv-row"><span class="kv-k">Generic Event API (Bearer)</span><span class="kv-v" style="cursor:pointer" onclick="copyText('${esc(origin)}/api/events','event endpoint')">POST ${esc(origin)}/api/events</span></div>
+            <div class="kv-row"><span class="kv-k">GitHub Webhook (HMAC)</span><span class="kv-v" style="cursor:pointer" onclick="copyText('${esc(origin)}/hooks/github','github webhook')">POST ${esc(origin)}/hooks/github</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+function startNewSchedule() {
+  STATE.scheduleDraft = { id: '', prompt: '', agent_name: '', channel: '', interval_secs: 3600, enabled: true, run_count: 0 };
+  render();
+  setTimeout(() => document.getElementById('sc-id')?.focus(), 20);
+}
+async function saveSchedule() {
+  const id = (document.getElementById('sc-id').value || '').trim();
+  const prompt = (document.getElementById('sc-prompt').value || '').trim();
+  const interval = parseInt(document.getElementById('sc-interval').value, 10) || 3600;
+  const agent = document.getElementById('sc-agent').value || null;
+  const channel = (document.getElementById('sc-channel').value || '').trim();
+  const enabled = !!document.getElementById('sc-enabled').checked;
+  if (!id || !prompt) return toast('Schedule ID and prompt are required');
+  try {
+    await apiPostJson('/api/schedules', {
+      id,
+      prompt,
+      agent_name: agent,
+      channel,
+      interval_secs: Math.max(60, interval),
+      enabled
+    });
+    STATE.selectedSchedule = id.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '');
+    STATE.scheduleDraft = null;
+    toast(`Saved schedule ${id}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Save schedule failed: ' + e.message); }
+}
+async function triggerScheduleNow(id) {
+  try {
+    const resp = await apiPostJson('/api/schedules/' + encodeURIComponent(id) + '/run', {});
+    toast(`Triggered ${id}`);
+    await loadCatalogAndIndex();
+    if (resp && resp.session_id) nav('session', resp.session_id);
+    else render();
+  } catch (e) { setError('Trigger failed: ' + e.message); }
+}
+async function deleteSchedule(id) {
+  if (!confirm(`Delete schedule ${id}?`)) return;
+  try {
+    await apiPostJson('/api/schedules/' + encodeURIComponent(id) + '/delete', {});
+    STATE.selectedSchedule = null;
+    STATE.scheduleDraft = null;
+    toast(`Deleted schedule ${id}`);
+    await loadCatalogAndIndex();
+    render();
+  } catch (e) { setError('Delete schedule failed: ' + e.message); }
 }
 
 async function selectPage(slug) {
@@ -2345,6 +2559,7 @@ function renderCmdK() {
   const q = (document.getElementById('cmdk-input').value || '').toLowerCase();
   const items = [
     ...DATA.sessions.map(s => ({ kind: 'SESSION', title: sessionTitle(s), sub: `${s.id} · @${s.agent_name || 'lead'}`, fn: () => nav('session', s.id) })),
+    ...DATA.schedules.map(sc => ({ kind: 'SCHEDULE', title: sc.id, sub: `every ${fmtInterval(sc.interval_secs)} · ${sc.prompt}`, fn: () => nav('schedules', sc.id) })),
     ...DATA.agents.map(a => ({ kind: 'AGENT', title: '@' + a.name, sub: a.description || 'Agent persona', fn: () => nav('agents', a.name) })),
     ...DATA.skills.map(s => ({ kind: 'SKILL', title: s.name, sub: s.description || 'Skill', fn: () => nav('skills', s.name) })),
     ...DATA.pages.map(p => ({ kind: 'PAGE', title: p.title || p.slug, sub: '/pages/' + p.slug, fn: () => nav('pages', p.slug) }))

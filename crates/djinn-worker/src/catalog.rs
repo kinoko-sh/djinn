@@ -1,7 +1,7 @@
 //! `Catalog` Durable Object (`Catalog/main`) — single typed boundary over Mini-Neon Postgres
 //! (`djinn` database) for dynamic `agents`, `skills`, `memories`, and `pages`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_sdk::{Actor, Cmd, Ctx, EffectOutput, Msg, SqlParam};
 use djinn_proto::{
@@ -69,6 +69,8 @@ pub struct CatalogState {
     next_id: u64,
     pending: BTreeMap<u64, PendingOp>,
     hydrates: BTreeMap<u64, HydrateJoin>,
+    #[serde(default)]
+    public_pages: BTreeSet<String>,
 }
 
 impl CatalogState {
@@ -373,6 +375,11 @@ fn dispatch_query(
                 return;
             }
             page.updated_at_ms = now_ms;
+            if page.is_public {
+                state.public_pages.insert(page.slug.clone());
+            } else {
+                state.public_pages.remove(&page.slug);
+            }
             let eff_id = state.alloc_id();
             let slug = page.slug.clone();
             state
@@ -387,6 +394,7 @@ fn dispatch_query(
             ));
         }
         CatalogQuery::DeletePage { slug } => {
+            state.public_pages.remove(&slug);
             let eff_id = state.alloc_id();
             state.pending.insert(
                 eff_id,
@@ -402,6 +410,23 @@ fn dispatch_query(
                 "DELETE FROM pages WHERE slug = $1",
                 vec![SqlParam::Text(slug)],
             ));
+        }
+        CatalogQuery::SetPageVisibility { slug, is_public } => {
+            let slug = slug.trim().to_string();
+            if slug.is_empty() {
+                reply(
+                    cmds,
+                    call_id,
+                    &CatalogReply::Err("page slug required".into()),
+                );
+                return;
+            }
+            if is_public {
+                state.public_pages.insert(slug);
+            } else {
+                state.public_pages.remove(&slug);
+            }
+            reply(cmds, call_id, &CatalogReply::Ok);
         }
         CatalogQuery::HydrateTurn { agent_name } => {
             let join_id = state.alloc_id();
@@ -519,10 +544,12 @@ fn handle_effect(
                     SimpleKind::ListAgents => CatalogReply::Agents(decode_agents(&rows)),
                     SimpleKind::ListSkills => CatalogReply::Skills(decode_skills(&rows)),
                     SimpleKind::ListMemories => CatalogReply::Memories(decode_memories(&rows)),
-                    SimpleKind::ListPages => CatalogReply::Pages(decode_pages(&rows)),
-                    SimpleKind::GetPage => {
-                        CatalogReply::Page(decode_pages(&rows).into_iter().next())
+                    SimpleKind::ListPages => {
+                        CatalogReply::Pages(decode_pages(&rows, &state.public_pages))
                     }
+                    SimpleKind::GetPage => CatalogReply::Page(
+                        decode_pages(&rows, &state.public_pages).into_iter().next(),
+                    ),
                 };
                 reply(cmds, call_id, &out);
             }
@@ -778,14 +805,19 @@ fn decode_memories(rows: &[Vec<Option<String>>]) -> Vec<MemoryEntry> {
         .collect()
 }
 
-fn decode_pages(rows: &[Vec<Option<String>>]) -> Vec<PageEntry> {
+fn decode_pages(rows: &[Vec<Option<String>>], public_pages: &BTreeSet<String>) -> Vec<PageEntry> {
     rows.iter()
-        .map(|r| PageEntry {
-            slug: col_str(r, 0),
-            title: col_str(r, 1),
-            cas_digest: col_str(r, 2),
-            session_id: col_str(r, 3),
-            updated_at_ms: col_u64(r, 4),
+        .map(|r| {
+            let slug = col_str(r, 0);
+            let is_public = public_pages.contains(&slug);
+            PageEntry {
+                slug,
+                title: col_str(r, 1),
+                cas_digest: col_str(r, 2),
+                session_id: col_str(r, 3),
+                updated_at_ms: col_u64(r, 4),
+                is_public,
+            }
         })
         .collect()
 }

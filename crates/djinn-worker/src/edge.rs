@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use alakir_sdk::{Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey};
 use djinn_proto::{
     AgentDef, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID,
-    IndexQuery, MemoryEntry, PageEntry, SESSION_CLASS, SessionMsg, SessionQuery, SessionSnapshot,
+    IndexMsg, IndexQuery, MemoryEntry, PageEntry, SCHEDULER_CLASS, SCHEDULER_ID, SESSION_CLASS,
+    ScheduleDef, SchedulerQuery, SchedulerReply, SessionMsg, SessionQuery, SessionSnapshot,
     SessionSummary, SkillDef, WORKER_NAME_DEFAULT,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ enum PendingUi {
     },
     PageLookup {
         req_id: u64,
+        is_authed: bool,
     },
     PageHtml {
         req_id: u64,
@@ -50,7 +52,11 @@ enum PendingUi {
         slug: String,
         title: String,
         session_id: String,
+        is_public: bool,
         redirect_to: Option<String>,
+    },
+    Scheduler {
+        req_id: u64,
     },
 }
 
@@ -78,6 +84,31 @@ struct ApiPageBody {
     html: String,
     #[serde(default)]
     session_id: String,
+    #[serde(default)]
+    is_public: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PageVisibilityBody {
+    is_public: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ApiEventBody {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,6 +149,19 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
         ("POST", "/slack/interactions") => {
             (state.clone(), handle_slack_interactions(&req, &worker, ctx))
         }
+        ("POST", "/hooks/github") => (state.clone(), handle_github_webhook(&req, &worker, ctx)),
+        ("GET", path) if path.starts_with("/pages/") => {
+            let slug = percent_decode(path.trim_start_matches("/pages/"));
+            let is_authed = require_auth(&req, false, ctx).is_ok();
+            state.pending = PendingUi::PageLookup {
+                req_id: req.id,
+                is_authed,
+            };
+            (
+                state.clone(),
+                vec![call_catalog(&worker, &CatalogQuery::GetPage { slug })],
+            )
+        }
         ("GET", "/login") => (
             state.clone(),
             vec![Cmd::reply_http(
@@ -138,6 +182,12 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
 
 fn call_catalog(worker: &str, query: &CatalogQuery) -> Cmd {
     let target = ObjectKey::new(worker, CATALOG_CLASS, CATALOG_ID);
+    let payload = serde_json::to_vec(query).unwrap_or_default();
+    Cmd::call_do(1, target, payload, Some(5_000))
+}
+
+fn call_scheduler(worker: &str, query: &SchedulerQuery) -> Cmd {
+    let target = ObjectKey::new(worker, SCHEDULER_CLASS, SCHEDULER_ID);
     let payload = serde_json::to_vec(query).unwrap_or_default();
     Cmd::call_do(1, target, payload, Some(5_000))
 }
@@ -262,6 +312,82 @@ fn handle_authed_http(
                         HttpResponse::json(202, &serde_json::json!({ "ok": true })),
                     ),
                 ],
+            )
+        }
+        ("POST", path) if path.starts_with("/api/sessions/") && path.ends_with("/delete") => {
+            let inner = path
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/delete");
+            let session_id = percent_decode(inner);
+            let target = ObjectKey::new(worker, INDEX_CLASS, INDEX_ID);
+            let payload =
+                serde_json::to_vec(&IndexMsg::Delete { id: session_id }).unwrap_or_default();
+            (
+                state.clone(),
+                vec![
+                    Cmd::cast_do(target, payload),
+                    Cmd::reply_http(
+                        req.id,
+                        HttpResponse::json(200, &serde_json::json!({ "ok": true })),
+                    ),
+                ],
+            )
+        }
+
+        // ── Generic Event Trigger (CI / alerts / webhooks) ──
+        ("POST", "/api/events") => (state.clone(), handle_api_event(&req, worker, ctx)),
+
+        // ── Schedules (DO Alarms) ──
+        ("GET", "/schedules") | ("GET", "/api/schedules") => {
+            if want_json || req.path == "/api/schedules" {
+                state.pending = PendingUi::Scheduler { req_id: req.id };
+                (
+                    state.clone(),
+                    vec![call_scheduler(worker, &SchedulerQuery::List)],
+                )
+            } else {
+                (
+                    state.clone(),
+                    vec![Cmd::reply_http(req.id, HttpResponse::html(200, UI_HTML))],
+                )
+            }
+        }
+        ("POST", "/api/schedules") => {
+            let Ok(sched) = serde_json::from_slice::<ScheduleDef>(&req.body) else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "invalid schedule JSON"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::Scheduler { req_id: req.id };
+            (
+                state.clone(),
+                vec![call_scheduler(worker, &SchedulerQuery::Upsert(sched))],
+            )
+        }
+        ("POST", path) if path.starts_with("/api/schedules/") && path.ends_with("/delete") => {
+            let id = percent_decode(
+                path.trim_start_matches("/api/schedules/")
+                    .trim_end_matches("/delete"),
+            );
+            state.pending = PendingUi::Scheduler { req_id: req.id };
+            (
+                state.clone(),
+                vec![call_scheduler(worker, &SchedulerQuery::Delete { id })],
+            )
+        }
+        ("POST", path) if path.starts_with("/api/schedules/") && path.ends_with("/run") => {
+            let id = percent_decode(
+                path.trim_start_matches("/api/schedules/")
+                    .trim_end_matches("/run"),
+            );
+            state.pending = PendingUi::Scheduler { req_id: req.id };
+            (
+                state.clone(),
+                vec![call_scheduler(worker, &SchedulerQuery::TriggerNow { id })],
             )
         }
 
@@ -499,14 +625,6 @@ fn handle_authed_http(
                 )
             }
         }
-        ("GET", path) if path.starts_with("/pages/") => {
-            let slug = percent_decode(path.trim_start_matches("/pages/"));
-            state.pending = PendingUi::PageLookup { req_id: req.id };
-            (
-                state.clone(),
-                vec![call_catalog(worker, &CatalogQuery::GetPage { slug })],
-            )
-        }
         ("POST", "/api/pages") => {
             let form = is_form_request(&req);
             let parsed = if form {
@@ -517,6 +635,9 @@ fn handle_authed_http(
                         title: f.get("title").cloned().unwrap_or_default(),
                         html: html.clone(),
                         session_id: f.get("session_id").cloned().unwrap_or_default(),
+                        is_public: f
+                            .get("is_public")
+                            .is_some_and(|v| matches!(v.as_str(), "true" | "1" | "on")),
                     }),
                     _ => None,
                 }
@@ -538,9 +659,39 @@ fn handle_authed_http(
                 slug: page.slug,
                 title: page.title,
                 session_id: page.session_id,
+                is_public: page.is_public,
                 redirect_to: form.then(|| "/pages".into()),
             };
             (state.clone(), vec![Cmd::cas_put(1, page.html.into_bytes())])
+        }
+        ("POST", path) if path.starts_with("/api/pages/") && path.ends_with("/visibility") => {
+            let slug = percent_decode(
+                path.trim_start_matches("/api/pages/")
+                    .trim_end_matches("/visibility"),
+            );
+            let Ok(vis) = serde_json::from_slice::<PageVisibilityBody>(&req.body) else {
+                return (
+                    state.clone(),
+                    vec![Cmd::reply_http(
+                        req.id,
+                        HttpResponse::text(400, "expected JSON { is_public: bool }"),
+                    )],
+                );
+            };
+            state.pending = PendingUi::CatalogWrite {
+                req_id: req.id,
+                redirect_to: None,
+            };
+            (
+                state.clone(),
+                vec![call_catalog(
+                    worker,
+                    &CatalogQuery::SetPageVisibility {
+                        slug,
+                        is_public: vis.is_public,
+                    },
+                )],
+            )
         }
         ("POST", path) if path.starts_with("/api/pages/") && path.ends_with("/delete") => {
             let slug = percent_decode(
@@ -956,6 +1107,177 @@ fn redirect_303(loc: &str) -> HttpResponse {
     }
 }
 
+fn handle_api_event(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cmd> {
+    let Ok(ev) = serde_json::from_slice::<ApiEventBody>(&req.body) else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(400, "expected JSON event payload"),
+        )];
+    };
+    let source = ev
+        .source
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "event".into());
+    let event_name = ev
+        .event
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "trigger".into());
+    let body_text = ev
+        .text
+        .or(ev.prompt)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(text) = body_text else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(400, "event requires non-empty 'text' or 'prompt'"),
+        )];
+    };
+    let channel = ev
+        .channel
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let reply_to_slack = channel.is_some();
+    let session_id = ev
+        .session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("event:{source}:{}", ctx.uuid_v4()));
+
+    let msg = SessionMsg::UserMessage {
+        event_id: ctx.uuid_v4(),
+        channel: channel.unwrap_or_else(|| format!("event:{source}")),
+        thread_ts: String::new(),
+        user: format!("{source}:{event_name}"),
+        text,
+        reply_to_slack,
+        only_if_active: false,
+        agent_name: ev.agent_name,
+        parent_session_id: None,
+        inline_soul_md: None,
+        message_ts: None,
+    };
+    let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
+    let payload = serde_json::to_vec(&msg).unwrap_or_default();
+    vec![
+        Cmd::cast_do(target, payload),
+        Cmd::reply_http(
+            req.id,
+            HttpResponse::json(
+                202,
+                &serde_json::json!({ "ok": true, "session_id": session_id }),
+            ),
+        ),
+    ]
+}
+
+fn handle_github_webhook(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cmd> {
+    let Some(secret) = ctx.env("GITHUB_WEBHOOK_SECRET").filter(|s| !s.is_empty()) else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(503, "GITHUB_WEBHOOK_SECRET not configured"),
+        )];
+    };
+    let Some(sig) = header_ci(&req.headers, "x-hub-signature-256") else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(401, "missing x-hub-signature-256"),
+        )];
+    };
+    let expected = format!(
+        "sha256={}",
+        hex_encode(&hmac_sha256(secret.as_bytes(), &req.body))
+    );
+    if !ct_eq(expected.as_bytes(), sig.as_bytes()) {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(401, "invalid github signature"),
+        )];
+    }
+
+    let event = header_ci(&req.headers, "x-github-event").unwrap_or("");
+    if event == "ping" {
+        return vec![Cmd::reply_http(req.id, HttpResponse::text(200, "pong"))];
+    }
+
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
+        return vec![Cmd::reply_http(
+            req.id,
+            HttpResponse::text(400, "invalid github json"),
+        )];
+    };
+    let repo = val["repository"]["full_name"].as_str().unwrap_or("unknown");
+    let sender = val["sender"]["login"].as_str().unwrap_or("github");
+    let delivery = header_ci(&req.headers, "x-github-delivery")
+        .map(String::from)
+        .unwrap_or_else(|| ctx.uuid_v4());
+
+    let (number, title, body, url) = match event {
+        "issue_comment" => (
+            val["issue"]["number"].as_u64(),
+            val["issue"]["title"].as_str().unwrap_or(""),
+            val["comment"]["body"].as_str().unwrap_or(""),
+            val["comment"]["html_url"].as_str().unwrap_or(""),
+        ),
+        "pull_request_review_comment" => (
+            val["pull_request"]["number"].as_u64(),
+            val["pull_request"]["title"].as_str().unwrap_or(""),
+            val["comment"]["body"].as_str().unwrap_or(""),
+            val["comment"]["html_url"].as_str().unwrap_or(""),
+        ),
+        "issues" if val["action"].as_str() == Some("opened") => (
+            val["issue"]["number"].as_u64(),
+            val["issue"]["title"].as_str().unwrap_or(""),
+            val["issue"]["body"].as_str().unwrap_or(""),
+            val["issue"]["html_url"].as_str().unwrap_or(""),
+        ),
+        "pull_request" if matches!(val["action"].as_str(), Some("opened" | "ready_for_review")) => {
+            (
+                val["pull_request"]["number"].as_u64(),
+                val["pull_request"]["title"].as_str().unwrap_or(""),
+                val["pull_request"]["body"].as_str().unwrap_or(""),
+                val["pull_request"]["html_url"].as_str().unwrap_or(""),
+            )
+        }
+        _ => return vec![Cmd::reply_http(req.id, HttpResponse::text(200, "ignored"))],
+    };
+
+    if !body.to_ascii_lowercase().contains("@djinn") {
+        return vec![Cmd::reply_http(req.id, HttpResponse::text(200, "ignored"))];
+    }
+
+    let num = number.unwrap_or(0);
+    let session_id = format!("gh:{repo}#{num}");
+    let prompt = format!(
+        "[GitHub {event} on {repo}#{num}: {title}]\nAuthor: {sender}\nURL: {url}\n\n{body}"
+    );
+    let msg = SessionMsg::UserMessage {
+        event_id: format!("gh:{delivery}"),
+        channel: format!("gh:{repo}"),
+        thread_ts: format!("#{num}"),
+        user: format!("gh:{sender}"),
+        text: prompt,
+        reply_to_slack: false,
+        only_if_active: false,
+        agent_name: None,
+        parent_session_id: None,
+        inline_soul_md: None,
+        message_ts: None,
+    };
+    let target = ObjectKey::new(worker, SESSION_CLASS, session_id.clone());
+    let payload = serde_json::to_vec(&msg).unwrap_or_default();
+    vec![
+        Cmd::cast_do(target, payload),
+        Cmd::reply_http(
+            req.id,
+            HttpResponse::json(
+                202,
+                &serde_json::json!({ "ok": true, "session_id": session_id }),
+            ),
+        ),
+    ]
+}
+
 fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, Vec<Cmd>) {
     match (state.pending.clone(), result) {
         (PendingUi::Index { req_id }, EffectOutput::DoReply { payload }) => {
@@ -1009,9 +1331,24 @@ fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, V
             };
             (state, vec![Cmd::reply_http(req_id, resp)])
         }
-        (PendingUi::PageLookup { req_id }, EffectOutput::DoReply { payload }) => {
+        (PendingUi::PageLookup { req_id, is_authed }, EffectOutput::DoReply { payload }) => {
             match serde_json::from_slice::<CatalogReply>(&payload) {
                 Ok(CatalogReply::Page(Some(page))) => {
+                    if !page.is_public && !is_authed {
+                        let mut headers = BTreeMap::new();
+                        headers.insert("location".into(), "/login".into());
+                        return (
+                            state,
+                            vec![Cmd::reply_http(
+                                req_id,
+                                HttpResponse {
+                                    status: 302,
+                                    headers,
+                                    body: Vec::new(),
+                                },
+                            )],
+                        );
+                    }
                     state.pending = PendingUi::PageHtml { req_id };
                     (state, vec![Cmd::cas_get(2, page.cas_digest)])
                 }
@@ -1019,7 +1356,17 @@ fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, V
                     state,
                     vec![Cmd::reply_http(
                         req_id,
-                        HttpResponse::text(404, "page not found"),
+                        if is_authed {
+                            HttpResponse::text(404, "page not found")
+                        } else {
+                            let mut headers = BTreeMap::new();
+                            headers.insert("location".into(), "/login".into());
+                            HttpResponse {
+                                status: 302,
+                                headers,
+                                body: Vec::new(),
+                            }
+                        },
                     )],
                 ),
                 Ok(CatalogReply::Err(e)) => (
@@ -1056,6 +1403,7 @@ fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, V
                 slug,
                 title,
                 session_id,
+                is_public,
                 redirect_to,
             },
             EffectOutput::CasPutOk { digest },
@@ -1071,18 +1419,35 @@ fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, V
                 cas_digest: digest,
                 session_id,
                 updated_at_ms: 0,
+                is_public,
             }))
             .unwrap_or_default();
             (state, vec![Cmd::call_do(2, target, payload, Some(5_000))])
+        }
+        (PendingUi::Scheduler { req_id }, EffectOutput::DoReply { payload }) => {
+            let resp = match serde_json::from_slice::<SchedulerReply>(&payload) {
+                Ok(SchedulerReply::Ok) => {
+                    HttpResponse::json(200, &serde_json::json!({ "ok": true }))
+                }
+                Ok(SchedulerReply::Schedules(list)) => HttpResponse::json(200, &list),
+                Ok(SchedulerReply::Triggered { session_id }) => HttpResponse::json(
+                    202,
+                    &serde_json::json!({ "ok": true, "session_id": session_id }),
+                ),
+                Ok(SchedulerReply::Err(e)) => HttpResponse::text(400, e),
+                Err(e) => HttpResponse::text(500, format!("decode scheduler reply: {e}")),
+            };
+            (state, vec![Cmd::reply_http(req_id, resp)])
         }
         (
             PendingUi::Index { req_id, .. }
             | PendingUi::Session { req_id, .. }
             | PendingUi::CatalogList { req_id, .. }
             | PendingUi::CatalogWrite { req_id, .. }
-            | PendingUi::PageLookup { req_id }
+            | PendingUi::PageLookup { req_id, .. }
             | PendingUi::PageHtml { req_id }
-            | PendingUi::PageStoreCas { req_id, .. },
+            | PendingUi::PageStoreCas { req_id, .. }
+            | PendingUi::Scheduler { req_id },
             EffectOutput::DoErr(e) | EffectOutput::CasErr(e),
         ) => (
             state,
@@ -1387,6 +1752,74 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(
             c,
             Cmd::HttpFetch { url, detached: true, .. } if url == "https://slack.com/api/chat.update"
+        )));
+    }
+
+    #[test]
+    fn public_vs_private_page_visibility_and_github_webhook() {
+        let mut h = TestHarness::<EdgeWorker>::new();
+        h.env.insert("ALAKIR_API_TOKEN".into(), "tok".into());
+        h.env.insert("GITHUB_WEBHOOK_SECRET".into(), "ghsec".into());
+
+        // 1. Unauthenticated GET /pages/demo looks up page; private -> 302 /login.
+        let cmds = h.send(Msg::Http(HttpRequest::get(1, "/pages/demo")));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::CallDo { .. })));
+        let private_page = PageEntry {
+            slug: "demo".into(),
+            title: "Demo".into(),
+            cas_digest: "sha256:abc".into(),
+            session_id: String::new(),
+            updated_at_ms: 0,
+            is_public: false,
+        };
+        let cmds = h.send(Msg::EffectResult {
+            id: 1,
+            result: EffectOutput::DoReply {
+                payload: serde_json::to_vec(&CatalogReply::Page(Some(private_page))).unwrap(),
+            },
+        });
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 302);
+
+        // 2. Public page proceeds to CAS fetch without auth.
+        h.send(Msg::Http(HttpRequest::get(2, "/pages/pub")));
+        let public_page = PageEntry {
+            slug: "pub".into(),
+            title: "Public".into(),
+            cas_digest: "sha256:def".into(),
+            session_id: String::new(),
+            updated_at_ms: 0,
+            is_public: true,
+        };
+        let cmds = h.send(Msg::EffectResult {
+            id: 1,
+            result: EffectOutput::DoReply {
+                payload: serde_json::to_vec(&CatalogReply::Page(Some(public_page))).unwrap(),
+            },
+        });
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::CasGet { digest, .. } if digest == "sha256:def"
+        )));
+
+        // 3. Signed GitHub issue_comment mentioning @djinn routes to Session/gh:<repo>#<num>.
+        let gh_body = br#"{"repository":{"full_name":"kinoko-sh/alakir"},"sender":{"login":"marce"},"issue":{"number":42,"title":"Bug"},"comment":{"body":"@djinn please investigate","html_url":"https://github.com/kinoko-sh/alakir/issues/42"}}"#;
+        let sig = format!("sha256={}", hex_encode(&hmac_sha256(b"ghsec", gh_body)));
+        let mut req = HttpRequest::post(3, "/hooks/github", gh_body.to_vec());
+        req.headers.insert("x-hub-signature-256".into(), sig);
+        req.headers
+            .insert("x-github-event".into(), "issue_comment".into());
+        req.headers.insert("x-github-delivery".into(), "d-1".into());
+        let cmds = h.send(Msg::Http(req));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::CastDo { target, .. } if target == &ObjectKey::new("djinn", "Session", "gh:kinoko-sh/alakir#42")
         )));
     }
 }

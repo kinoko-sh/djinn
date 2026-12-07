@@ -15,7 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use djinn_proto::{
     AgentDef, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, MemoryEntry, PageEntry,
-    SESSION_CLASS, SessionMsg, SessionQuery, SessionSnapshot, SkillDef, WORKER_NAME_DEFAULT,
+    SCHEDULER_CLASS, SCHEDULER_ID, SESSION_CLASS, ScheduleDef, SchedulerQuery, SchedulerReply,
+    SessionMsg, SessionQuery, SessionSnapshot, SkillDef, WORKER_NAME_DEFAULT,
 };
 use serde_json::{Value, json};
 
@@ -56,6 +57,21 @@ impl McpContext {
             .call_do(&self.worker, CATALOG_CLASS, CATALOG_ID, &payload, 10_000)
             .map_err(|e| e.to_string())?;
         serde_json::from_slice(&raw).map_err(|e| format!("decode CatalogReply: {e}"))
+    }
+
+    fn call_scheduler(&self, q: &SchedulerQuery) -> Result<SchedulerReply, String> {
+        let payload = serde_json::to_vec(q).map_err(|e| e.to_string())?;
+        let raw = self
+            .sock
+            .call_do(
+                &self.worker,
+                SCHEDULER_CLASS,
+                SCHEDULER_ID,
+                &payload,
+                10_000,
+            )
+            .map_err(|e| e.to_string())?;
+        serde_json::from_slice(&raw).map_err(|e| format!("decode SchedulerReply: {e}"))
     }
 }
 
@@ -275,9 +291,40 @@ fn tool_schemas() -> Value {
                 "properties": {
                     "slug": { "type": "string" },
                     "title": { "type": "string" },
-                    "html": { "type": "string" }
+                    "html": { "type": "string" },
+                    "public": { "type": "boolean", "description": "If true, allow unauthenticated external access to /pages/<slug>" }
                 },
                 "required": ["slug", "html"]
+            }
+        },
+        {
+            "name": "schedule_list",
+            "description": "List all recurring scheduled prompts configured in Djinn.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "schedule_upsert",
+            "description": "Create or update a recurring scheduled prompt (driven by Alakir DO alarms). Set channel to a Slack channel ID to post results to Slack.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Short slug id (e.g. morning-digest)" },
+                    "prompt": { "type": "string", "description": "Prompt to execute on each interval" },
+                    "interval_secs": { "type": "integer", "description": "Interval in seconds (minimum 60; e.g. 3600 = hourly, 86400 = daily)" },
+                    "agent": { "type": "string", "description": "Optional agent persona name" },
+                    "channel": { "type": "string", "description": "Optional Slack channel ID to post output to" },
+                    "enabled": { "type": "boolean", "description": "Defaults to true" }
+                },
+                "required": ["id", "prompt", "interval_secs"]
+            }
+        },
+        {
+            "name": "schedule_delete",
+            "description": "Delete a recurring schedule by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
             }
         },
         {
@@ -528,6 +575,7 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
             let slug = req_str(args, "slug")?;
             let html = req_str(args, "html")?;
             let title = opt_str(args, "title").unwrap_or_else(|| slug.clone());
+            let is_public = args.get("public").and_then(Value::as_bool).unwrap_or(false);
             let digest = ctx
                 .sock
                 .cas_put(html.as_bytes())
@@ -538,6 +586,7 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
                 cas_digest: digest.clone(),
                 session_id: ctx.session_id.clone(),
                 updated_at_ms: 0,
+                is_public,
             };
             match ctx.call_catalog(&CatalogQuery::UpsertPage(page))? {
                 CatalogReply::Ok => {
@@ -545,10 +594,45 @@ fn call_tool(ctx: &mut McpContext, name: &str, args: &Value) -> Result<String, S
                     Ok(json!({
                         "url": format!("{base}/pages/{}", crate::sock::percent_encode(&slug)),
                         "cas_digest": digest,
+                        "is_public": is_public,
                     })
                     .to_string())
                 }
                 CatalogReply::Err(e) => Err(e),
+                other => Err(format!("unexpected reply: {other:?}")),
+            }
+        }
+        "schedule_list" => match ctx.call_scheduler(&SchedulerQuery::List)? {
+            SchedulerReply::Schedules(s) => {
+                serde_json::to_string_pretty(&s).map_err(|e| e.to_string())
+            }
+            SchedulerReply::Err(e) => Err(e),
+            other => Err(format!("unexpected reply: {other:?}")),
+        },
+        "schedule_upsert" => {
+            let sched = ScheduleDef {
+                id: req_str(args, "id")?,
+                prompt: req_str(args, "prompt")?,
+                interval_secs: args
+                    .get("interval_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3600),
+                agent_name: opt_str(args, "agent"),
+                channel: opt_str(args, "channel").unwrap_or_default(),
+                enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                ..Default::default()
+            };
+            match ctx.call_scheduler(&SchedulerQuery::Upsert(sched))? {
+                SchedulerReply::Ok => Ok("schedule saved".into()),
+                SchedulerReply::Err(e) => Err(e),
+                other => Err(format!("unexpected reply: {other:?}")),
+            }
+        }
+        "schedule_delete" => {
+            let id = req_str(args, "id")?;
+            match ctx.call_scheduler(&SchedulerQuery::Delete { id })? {
+                SchedulerReply::Ok => Ok("schedule deleted".into()),
+                SchedulerReply::Err(e) => Err(e),
                 other => Err(format!("unexpected reply: {other:?}")),
             }
         }

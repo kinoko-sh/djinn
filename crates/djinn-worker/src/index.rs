@@ -35,6 +35,9 @@ impl Actor for IndexActor {
                     Ok(IndexMsg::Upsert(summary)) => {
                         state.sessions.insert(summary.id.clone(), summary);
                     }
+                    Ok(IndexMsg::Delete { id }) => {
+                        state.sessions.remove(&id);
+                    }
                     Err(e) => ctx.warn(format!("index ignoring invalid cast: {e}")),
                 }
                 (state, Vec::new())

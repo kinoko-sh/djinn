@@ -236,6 +236,7 @@ pub fn strip_leading_mention(text: &str) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct PostMessageBody<'a> {
     pub channel: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub thread_ts: &'a str,
     pub text: &'a str,
 }
@@ -243,6 +244,7 @@ pub struct PostMessageBody<'a> {
 #[derive(Debug, Clone, Serialize)]
 pub struct PostBlocksBody<'a> {
     pub channel: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub thread_ts: &'a str,
     pub text: &'a str,
     pub blocks: serde_json::Value,

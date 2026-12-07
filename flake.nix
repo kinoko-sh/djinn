@@ -145,6 +145,7 @@
                 (ak.mkDo { name = "Session"; })
                 (ak.mkDo { name = "Index"; })
                 (ak.mkDo { name = "Catalog"; })
+                (ak.mkDo { name = "Scheduler"; })
               ];
               env = {
                 DJINN_WORKER_NAME = "djinn";
@@ -193,6 +194,14 @@
                       "cast"
                     ];
                   }
+                  {
+                    worker = "djinn";
+                    class = "Scheduler";
+                    ops = [
+                      "call"
+                      "cast"
+                    ];
+                  }
                 ];
                 jobs = [ "djinn-runner" ];
                 egress = [ "slack.com" ];
@@ -228,6 +237,11 @@
                   {
                     worker = "djinn";
                     class = "Catalog";
+                    ops = [ "call" ];
+                  }
+                  {
+                    worker = "djinn";
+                    class = "Scheduler";
                     ops = [ "call" ];
                   }
                 ];
