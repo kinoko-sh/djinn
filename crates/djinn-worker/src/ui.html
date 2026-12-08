@@ -615,8 +615,8 @@
     </div>
 
     <div class="sidebar-foot">
-      <span style="display:flex;align-items:center;gap:6px"><span class="dot dot-ok" id="sync-dot"></span><span id="sync-lbl">synced</span></span>
-      <form method="POST" action="/logout" style="margin:0"><button type="submit" class="foot-link">sign out</button></form>
+      <span style="display:flex;align-items:center;gap:6px;min-width:0"><span class="dot dot-ok" id="sync-dot"></span><span id="sync-lbl" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">synced</span></span>
+      <button type="button" class="foot-link" id="btn-sign-out" onclick="signOut()">sign out</button>
     </div>
   </aside>
 
@@ -746,14 +746,78 @@ const STATE = {
   showRawJson: false
 };
 
-// ─── API HELPERS ───────────────────────────────────────────────────────────────
+// ─── API & EDGE AUTH HELPERS ───────────────────────────────────────────────────
+let _refreshInflight = null;
+let _edgeUser = null;
+
+function edgeLoginUrl() {
+  const next = encodeURIComponent(location.pathname + location.search);
+  return '/__alakir_auth/login?next=' + next;
+}
+
+async function refreshEdgeSession() {
+  if (_refreshInflight) return _refreshInflight;
+  _refreshInflight = (async () => {
+    try {
+      const r = await fetch('/__alakir_auth/refresh', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      return r.ok;
+    } catch {
+      return false;
+    } finally {
+      _refreshInflight = null;
+    }
+  })();
+  return _refreshInflight;
+}
+
+async function loadEdgeUser() {
+  try {
+    let r = await fetch('/__alakir_auth/me', { credentials: 'same-origin' });
+    if (r.status === 401 && await refreshEdgeSession()) {
+      r = await fetch('/__alakir_auth/me', { credentials: 'same-origin' });
+    }
+    if (!r.ok) return;
+    const me = await r.json();
+    if (me && me.email) {
+      _edgeUser = me;
+      const lbl = document.getElementById('sync-lbl');
+      if (lbl) {
+        lbl.textContent = me.email.split('@')[0];
+        lbl.title = `Signed in as ${me.email} (${me.method || 'passkey'})`;
+      }
+    }
+  } catch {
+    // Non-fatal if running without Edge Auth (e.g. local dev).
+  }
+}
+
+async function signOut() {
+  try {
+    await fetch('/__alakir_auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin'
+    });
+  } catch {}
+  window.location.assign(edgeLoginUrl());
+}
+
 async function apiFetch(path, opts) {
-  const res = await fetch(path, Object.assign({
+  const doFetch = () => fetch(path, Object.assign({
     headers: { 'Accept': 'application/json' },
     credentials: 'same-origin'
   }, opts || {}));
+
+  let res = await doFetch();
   if (res.status === 401) {
-    window.location.href = '/login';
+    if (await refreshEdgeSession()) {
+      res = await doFetch();
+    }
+  }
+  if (res.status === 401) {
+    window.location.href = edgeLoginUrl();
     throw new Error('unauthorized');
   }
   if (!res.ok) {
@@ -784,7 +848,14 @@ function setSyncState(ok, label) {
   const dot = document.getElementById('sync-dot');
   const lbl = document.getElementById('sync-lbl');
   if (dot) dot.className = 'dot ' + (ok ? 'dot-ok' : 'dot-bad');
-  if (lbl) lbl.textContent = label || (ok ? 'synced' : 'error');
+  if (lbl) {
+    if (ok && _edgeUser && _edgeUser.email) {
+      lbl.textContent = _edgeUser.email.split('@')[0];
+      lbl.title = `Signed in as ${_edgeUser.email} (${_edgeUser.method || 'passkey'})`;
+    } else {
+      lbl.textContent = label || (ok ? 'synced' : 'error');
+    }
+  }
 }
 
 async function loadCatalogAndIndex() {
@@ -2696,6 +2767,7 @@ document.addEventListener('keydown', e => {
 (async function boot() {
   parseLocation();
   render();
+  loadEdgeUser();
   await refreshAll(false);
   setInterval(async () => {
     if (document.hidden) return;
