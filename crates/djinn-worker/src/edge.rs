@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use alakir_sdk::{Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey};
+use alakir_sdk::{
+    Actor, AuthIdentity, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey,
+};
 use djinn_proto::{
     AgentDef, CATALOG_CLASS, CATALOG_ID, CatalogQuery, CatalogReply, INDEX_CLASS, INDEX_ID,
     IndexMsg, IndexQuery, MemoryEntry, PageEntry, SCHEDULER_CLASS, SCHEDULER_ID, SESSION_CLASS,
@@ -17,10 +19,7 @@ use crate::slack::{
     ButtonActionValue, SlackEnvelope, SlackInteraction, UpdateMessageBody, build_answered_blocks,
     ct_eq, header_ci, hex_encode, hmac_sha256, strip_leading_mention, verify_slack_request,
 };
-use crate::ui::{UI_HTML, percent_encode_path, render_login};
-
-const AUTH_COOKIE_NAME: &str = "djinn_auth";
-const AUTH_COOKIE_CONTEXT: &[u8] = b"djinn-ui-cookie-v1";
+use crate::ui::{UI_HTML, percent_encode_path};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 enum PendingUi {
@@ -42,6 +41,7 @@ enum PendingUi {
     PageLookup {
         req_id: u64,
         is_authed: bool,
+        redirect_path: String,
     },
     PageHtml {
         req_id: u64,
@@ -156,6 +156,7 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
             state.pending = PendingUi::PageLookup {
                 req_id: req.id,
                 is_authed,
+                redirect_path: req.path.clone(),
             };
             (
                 state.clone(),
@@ -164,13 +165,8 @@ fn handle_http(state: &mut EdgeState, req: HttpRequest, ctx: &mut Ctx) -> (EdgeS
         }
         ("GET", "/login") => (
             state.clone(),
-            vec![Cmd::reply_http(
-                req.id,
-                HttpResponse::html(200, render_login(None)),
-            )],
+            vec![Cmd::reply_http(req.id, redirect_302_login("/"))],
         ),
-        ("POST", "/login") => (state.clone(), handle_login(&req, ctx)),
-        ("POST", "/logout") => (state.clone(), handle_logout(&req)),
         _ => {
             if let Err(resp) = require_auth(&req, want_json, ctx) {
                 return (state.clone(), vec![Cmd::reply_http(req.id, resp)]);
@@ -718,111 +714,58 @@ fn handle_authed_http(
     }
 }
 
-fn configured_ui_token(ctx: &Ctx) -> Option<&str> {
+fn redirect_302_login(next_path: &str) -> HttpResponse {
+    let mut headers = BTreeMap::new();
+    let loc = if next_path.is_empty() || next_path == "/" {
+        "/__alakir_auth/login".to_string()
+    } else {
+        format!(
+            "/__alakir_auth/login?next={}",
+            percent_encode_path(next_path)
+        )
+    };
+    headers.insert("location".into(), loc);
+    HttpResponse {
+        status: 302,
+        headers,
+        body: Vec::new(),
+    }
+}
+
+fn configured_api_token(ctx: &Ctx) -> Option<&str> {
     ctx.env("DJINN_UI_TOKEN")
         .filter(|s| !s.is_empty())
         .or_else(|| ctx.env("ALAKIR_API_TOKEN").filter(|s| !s.is_empty()))
 }
 
-fn expected_cookie_value(token: &str) -> String {
-    hex_encode(&hmac_sha256(token.as_bytes(), AUTH_COOKIE_CONTEXT))
-}
-
-fn extract_cookie<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    let raw = header_ci(headers, "cookie")?;
-    for part in raw.split(';') {
-        if let Some((k, v)) = part.trim().split_once('=')
-            && k.trim() == name
-        {
-            return Some(v.trim());
-        }
+/// Fail-closed auth gate accepting either:
+/// 1. Trusted Alakir Edge Auth identity headers (`req.auth()`, unforgeable because Edge Ingress
+///    strips all client-supplied `x-alakir-auth-*` headers before verification), or
+/// 2. Static `Authorization: Bearer <token>` for machine-to-machine CI/webhook calls (`/api/events`,
+///    `/api/messages`).
+fn require_auth(
+    req: &HttpRequest,
+    want_json: bool,
+    ctx: &mut Ctx,
+) -> Result<Option<AuthIdentity>, HttpResponse> {
+    if let Some(id) = req.auth() {
+        return Ok(Some(id));
     }
-    None
-}
 
-fn require_auth(req: &HttpRequest, want_json: bool, ctx: &mut Ctx) -> Result<(), HttpResponse> {
-    let Some(token) = configured_ui_token(ctx) else {
-        ctx.error("no DJINN_UI_TOKEN or ALAKIR_API_TOKEN configured; failing closed");
-        return Err(HttpResponse::text(500, "auth token not configured"));
-    };
-
-    if let Some(auth) = header_ci(&req.headers, "authorization")
+    if let Some(token) = configured_api_token(ctx)
+        && let Some(auth) = header_ci(&req.headers, "authorization")
         && let Some(bearer) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
         && ct_eq(bearer.trim().as_bytes(), token.as_bytes())
     {
-        return Ok(());
-    }
-
-    let want_cookie = expected_cookie_value(token);
-    if let Some(cookie_val) = extract_cookie(&req.headers, AUTH_COOKIE_NAME)
-        && ct_eq(cookie_val.as_bytes(), want_cookie.as_bytes())
-    {
-        return Ok(());
+        return Ok(None);
     }
 
     if req.method == "GET" && !want_json && !req.path.starts_with("/api/") {
-        let mut headers = BTreeMap::new();
-        headers.insert("location".into(), "/login".into());
-        return Err(HttpResponse {
-            status: 302,
-            headers,
-            body: Vec::new(),
-        });
+        return Err(redirect_302_login(&req.path));
     }
     Err(HttpResponse::text(401, "unauthorized"))
-}
-
-fn handle_login(req: &HttpRequest, ctx: &mut Ctx) -> Vec<Cmd> {
-    let Some(expected) = configured_ui_token(ctx) else {
-        return vec![Cmd::reply_http(
-            req.id,
-            HttpResponse::text(500, "auth token not configured"),
-        )];
-    };
-    let fields = parse_form_urlencoded(&req.body);
-    let provided = fields.get("token").map(String::as_str).unwrap_or("");
-    if !ct_eq(provided.trim().as_bytes(), expected.as_bytes()) {
-        return vec![Cmd::reply_http(
-            req.id,
-            HttpResponse::html(401, render_login(Some("Invalid access token."))),
-        )];
-    }
-    let mac = expected_cookie_value(expected);
-    let mut headers = BTreeMap::new();
-    headers.insert(
-        "set-cookie".into(),
-        format!(
-            "{AUTH_COOKIE_NAME}={mac}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
-        ),
-    );
-    headers.insert("location".into(), "/".into());
-    vec![Cmd::reply_http(
-        req.id,
-        HttpResponse {
-            status: 303,
-            headers,
-            body: Vec::new(),
-        },
-    )]
-}
-
-fn handle_logout(req: &HttpRequest) -> Vec<Cmd> {
-    let mut headers = BTreeMap::new();
-    headers.insert(
-        "set-cookie".into(),
-        format!("{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"),
-    );
-    headers.insert("location".into(), "/login".into());
-    vec![Cmd::reply_http(
-        req.id,
-        HttpResponse {
-            status: 303,
-            headers,
-            body: Vec::new(),
-        },
-    )]
 }
 
 fn handle_slack_events(req: &HttpRequest, worker: &str, ctx: &mut Ctx) -> Vec<Cmd> {
@@ -1097,11 +1040,17 @@ fn handle_api_message(
         .session_id
         .or(default_session_id)
         .unwrap_or_else(|| format!("web:{}", ctx.uuid_v4()));
+    let verified_author = req
+        .auth()
+        .map(|a| if !a.email.is_empty() { a.email } else { a.user });
     let msg = SessionMsg::UserMessage {
         event_id: ctx.uuid_v4(),
         channel: "web".into(),
         thread_ts: session_id.clone(),
-        user: body.user.unwrap_or_else(|| "web".into()),
+        user: body
+            .user
+            .or(verified_author)
+            .unwrap_or_else(|| "web".into()),
         text,
         reply_to_slack: false,
         only_if_active: false,
@@ -1362,57 +1311,53 @@ fn handle_ui_result(mut state: EdgeState, result: EffectOutput) -> (EdgeState, V
             };
             (state, vec![Cmd::reply_http(req_id, resp)])
         }
-        (PendingUi::PageLookup { req_id, is_authed }, EffectOutput::DoReply { payload }) => {
-            match serde_json::from_slice::<CatalogReply>(&payload) {
-                Ok(CatalogReply::Page(Some(page))) => {
-                    if !page.is_public && !is_authed {
+        (
+            PendingUi::PageLookup {
+                req_id,
+                is_authed,
+                redirect_path,
+            },
+            EffectOutput::DoReply { payload },
+        ) => match serde_json::from_slice::<CatalogReply>(&payload) {
+            Ok(CatalogReply::Page(Some(page))) => {
+                if !page.is_public && !is_authed {
+                    return (
+                        state,
+                        vec![Cmd::reply_http(req_id, redirect_302_login(&redirect_path))],
+                    );
+                }
+                state.pending = PendingUi::PageHtml { req_id };
+                (state, vec![Cmd::cas_get(2, page.cas_digest)])
+            }
+            Ok(CatalogReply::Page(None)) => (
+                state,
+                vec![Cmd::reply_http(
+                    req_id,
+                    if is_authed {
+                        HttpResponse::text(404, "page not found")
+                    } else {
                         let mut headers = BTreeMap::new();
                         headers.insert("location".into(), "/login".into());
-                        return (
-                            state,
-                            vec![Cmd::reply_http(
-                                req_id,
-                                HttpResponse {
-                                    status: 302,
-                                    headers,
-                                    body: Vec::new(),
-                                },
-                            )],
-                        );
-                    }
-                    state.pending = PendingUi::PageHtml { req_id };
-                    (state, vec![Cmd::cas_get(2, page.cas_digest)])
-                }
-                Ok(CatalogReply::Page(None)) => (
-                    state,
-                    vec![Cmd::reply_http(
-                        req_id,
-                        if is_authed {
-                            HttpResponse::text(404, "page not found")
-                        } else {
-                            let mut headers = BTreeMap::new();
-                            headers.insert("location".into(), "/login".into());
-                            HttpResponse {
-                                status: 302,
-                                headers,
-                                body: Vec::new(),
-                            }
-                        },
-                    )],
-                ),
-                Ok(CatalogReply::Err(e)) => (
-                    state,
-                    vec![Cmd::reply_http(req_id, HttpResponse::text(500, e))],
-                ),
-                _ => (
-                    state,
-                    vec![Cmd::reply_http(
-                        req_id,
-                        HttpResponse::text(500, "unexpected page lookup reply"),
-                    )],
-                ),
-            }
-        }
+                        HttpResponse {
+                            status: 302,
+                            headers,
+                            body: Vec::new(),
+                        }
+                    },
+                )],
+            ),
+            Ok(CatalogReply::Err(e)) => (
+                state,
+                vec![Cmd::reply_http(req_id, HttpResponse::text(500, e))],
+            ),
+            _ => (
+                state,
+                vec![Cmd::reply_http(
+                    req_id,
+                    HttpResponse::text(500, "unexpected page lookup reply"),
+                )],
+            ),
+        },
         (PendingUi::PageHtml { req_id }, EffectOutput::CasBytes { data, .. }) => (
             state,
             vec![Cmd::reply_http(
@@ -1643,24 +1588,11 @@ mod tests {
     }
 
     #[test]
-    fn ui_and_api_fail_closed_without_auth() {
+    fn ui_and_api_use_edge_auth_and_bearer_fallback_fail_closed() {
         let mut h = TestHarness::<EdgeWorker>::new();
 
-        // Missing token -> 500 fail closed.
+        // Unauthenticated browser GET -> 302 /__alakir_auth/login (even without static token).
         let cmds = h.send(Msg::Http(HttpRequest::get(1, "/")));
-        let resp = cmds
-            .iter()
-            .find_map(|c| match c {
-                Cmd::ReplyHttp { response, .. } => Some(response),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(resp.status, 500);
-
-        h.env.insert("ALAKIR_API_TOKEN".into(), "secret-tok".into());
-
-        // Unauthenticated browser GET -> 302 /login.
-        let cmds = h.send(Msg::Http(HttpRequest::get(2, "/")));
         let resp = cmds
             .iter()
             .find_map(|c| match c {
@@ -1671,7 +1603,22 @@ mod tests {
         assert_eq!(resp.status, 302);
         assert_eq!(
             resp.headers.get("location").map(String::as_str),
-            Some("/login")
+            Some("/__alakir_auth/login")
+        );
+
+        // Legacy GET /login redirects to /__alakir_auth/login.
+        let cmds = h.send(Msg::Http(HttpRequest::get(2, "/login")));
+        let resp = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::ReplyHttp { response, .. } => Some(response),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.headers.get("location").map(String::as_str),
+            Some("/__alakir_auth/login")
         );
 
         // Unauthenticated POST /api/messages -> 401.
@@ -1689,27 +1636,21 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status, 401);
 
-        // Login sets HttpOnly cookie -> subsequent GET / calls Index DO.
-        let cmds = h.send(Msg::Http(HttpRequest::post(
-            4,
-            "/login",
-            b"token=secret-tok".to_vec(),
-        )));
-        let cookie = cmds
-            .iter()
-            .find_map(|c| match c {
-                Cmd::ReplyHttp { response, .. } => {
-                    assert_eq!(response.status, 303);
-                    response.headers.get("set-cookie").cloned()
-                }
-                _ => None,
-            })
-            .expect("expected Set-Cookie");
-        let cookie_pair = cookie.split(';').next().unwrap().to_string();
+        // Verified Alakir Edge Auth headers grant access to UI, /api/sessions, and attribute messages!
+        let attach_edge_auth = |req: &mut HttpRequest| {
+            req.headers
+                .insert("x-alakir-auth-user".into(), "usr_marce".into());
+            req.headers
+                .insert("x-alakir-auth-realm".into(), "djinn".into());
+            req.headers
+                .insert("x-alakir-auth-email".into(), "marce@dziban.net".into());
+            req.headers
+                .insert("x-alakir-auth-method".into(), "passkey".into());
+        };
 
-        let mut req = HttpRequest::get(5, "/");
-        req.headers.insert("cookie".into(), cookie_pair.clone());
-        let cmds = h.send(Msg::Http(req));
+        let mut ui_req = HttpRequest::get(4, "/");
+        attach_edge_auth(&mut ui_req);
+        let cmds = h.send(Msg::Http(ui_req));
         let spa_resp = cmds
             .iter()
             .find_map(|c| match c {
@@ -1720,14 +1661,33 @@ mod tests {
         assert_eq!(spa_resp.status, 200);
         assert!(String::from_utf8_lossy(&spa_resp.body).contains("DJINN"));
 
-        // JSON API endpoint calls Index DO.
-        let mut list_req = HttpRequest::get(6, "/api/sessions");
-        list_req.headers.insert("cookie".into(), cookie_pair);
+        let mut list_req = HttpRequest::get(5, "/api/sessions");
+        attach_edge_auth(&mut list_req);
         let cmds = h.send(Msg::Http(list_req));
         assert!(cmds.iter().any(|c| matches!(c, Cmd::CallDo { .. })));
 
-        // Bearer token works on POST /api/messages.
-        let mut api_req = HttpRequest::post(7, "/api/messages", br#"{"text":"hello"}"#.to_vec());
+        // Web message attributes author to the verified Edge Auth email.
+        let mut msg_req =
+            HttpRequest::post(6, "/api/messages", br#"{"text":"hello edge"}"#.to_vec());
+        attach_edge_auth(&mut msg_req);
+        let cmds = h.send(Msg::Http(msg_req));
+        let payload = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::CastDo { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .expect("expected CastDo to Session");
+        let sent: SessionMsg = serde_json::from_slice(payload).unwrap();
+        assert!(matches!(
+            sent,
+            SessionMsg::UserMessage { user, text, .. }
+                if user == "marce@dziban.net" && text == "hello edge"
+        ));
+
+        // Machine-to-machine Bearer token still works on POST /api/messages.
+        h.env.insert("ALAKIR_API_TOKEN".into(), "secret-tok".into());
+        let mut api_req = HttpRequest::post(7, "/api/messages", br#"{"text":"hello ci"}"#.to_vec());
         api_req
             .headers
             .insert("authorization".into(), "Bearer secret-tok".into());
@@ -1792,7 +1752,7 @@ mod tests {
         h.env.insert("ALAKIR_API_TOKEN".into(), "tok".into());
         h.env.insert("GITHUB_WEBHOOK_SECRET".into(), "ghsec".into());
 
-        // 1. Unauthenticated GET /pages/demo looks up page; private -> 302 /login.
+        // 1. Unauthenticated GET /pages/demo looks up page; private -> 302 /__alakir_auth/login.
         let cmds = h.send(Msg::Http(HttpRequest::get(1, "/pages/demo")));
         assert!(cmds.iter().any(|c| matches!(c, Cmd::CallDo { .. })));
         let private_page = PageEntry {
@@ -1806,7 +1766,8 @@ mod tests {
         let cmds = h.send(Msg::EffectResult {
             id: 1,
             result: EffectOutput::DoReply {
-                payload: serde_json::to_vec(&CatalogReply::Page(Some(private_page))).unwrap(),
+                payload: serde_json::to_vec(&CatalogReply::Page(Some(private_page.clone())))
+                    .unwrap(),
             },
         });
         let resp = cmds
@@ -1817,6 +1778,31 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resp.status, 302);
+        assert!(
+            resp.headers
+                .get("location")
+                .is_some_and(|l| l.starts_with("/__alakir_auth/login?next="))
+        );
+
+        // 1b. Authenticated Edge Auth GET /pages/demo proceeds to CAS fetch!
+        let mut authed_page_req = HttpRequest::get(10, "/pages/demo");
+        authed_page_req
+            .headers
+            .insert("x-alakir-auth-user".into(), "usr_1".into());
+        authed_page_req
+            .headers
+            .insert("x-alakir-auth-realm".into(), "djinn".into());
+        h.send(Msg::Http(authed_page_req));
+        let cmds = h.send(Msg::EffectResult {
+            id: 1,
+            result: EffectOutput::DoReply {
+                payload: serde_json::to_vec(&CatalogReply::Page(Some(private_page))).unwrap(),
+            },
+        });
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Cmd::CasGet { digest, .. } if digest == "sha256:abc"
+        )));
 
         // 2. Public page proceeds to CAS fetch without auth.
         h.send(Msg::Http(HttpRequest::get(2, "/pages/pub")));

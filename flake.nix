@@ -133,12 +133,64 @@
           appSpec = ak.mkApp {
             databases.djinn = ak.mkDatabase { };
 
+            auth_realms.djinn = ak.mkAuthRealm {
+              signup = {
+                kind = "invite_only";
+              };
+              passkeys = true;
+              require_uv = true;
+            };
+
             workers.djinn = ak.mkWorker {
               wasm_path = "${djinn-worker-wasm}/lib/djinn_worker.wasm";
               routes = [
                 {
                   host = "djinn.dziban.net";
                   path_prefix = "/";
+                  auth = {
+                    realm = "djinn";
+                    mode = "required";
+                  };
+                }
+                {
+                  host = "djinn.dziban.net";
+                  path_prefix = "/api";
+                  auth = {
+                    realm = "djinn";
+                    mode = "optional";
+                  };
+                }
+                {
+                  host = "djinn.dziban.net";
+                  path_prefix = "/pages";
+                  auth = {
+                    realm = "djinn";
+                    mode = "optional";
+                  };
+                }
+                {
+                  host = "djinn.dziban.net";
+                  path_prefix = "/healthz";
+                  auth = {
+                    realm = "djinn";
+                    mode = "public";
+                  };
+                }
+                {
+                  host = "djinn.dziban.net";
+                  path_prefix = "/slack";
+                  auth = {
+                    realm = "djinn";
+                    mode = "public";
+                  };
+                }
+                {
+                  host = "djinn.dziban.net";
+                  path_prefix = "/hooks";
+                  auth = {
+                    realm = "djinn";
+                    mode = "public";
+                  };
                 }
               ];
               do_classes = [

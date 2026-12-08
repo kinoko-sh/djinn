@@ -7,11 +7,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796632578,
-        "narHash": "sha256-fDtZUndbCS1DCGP/qCrkFs2sD4PonOfYJb5GMzjwvHY=",
+        "lastModified": 1796731567,
+        "narHash": "sha256-zzWhaZSOKsl7GNlGhY2SxKnWM81/PqLanN/mxhe2T3A=",
         "owner": "kinoko-sh",
         "repo": "alakir",
-        "rev": "2f0e8538e3a9d8d417c2e7172ab2eda5a981d332",
+        "rev": "48d1ab76da9073190dd32b1ae29fe2cb7e483ee2",
         "type": "github"
       },
       "original": {
